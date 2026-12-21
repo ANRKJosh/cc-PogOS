@@ -1627,8 +1627,8 @@ local function okPath(p) return type(p) == \"string\" and #p <= 64 and p:match(\
 local function apps(f) return db.update(DB, function(t) t.apps = t.apps or {} return f(t.apps) end) end\
 local function get(name) return (db.load(DB).apps or {})[tostring(name)] or error(\"no app called \" .. tostring(name), 0) end\
 local function clean(t) return (tostring(t):gsub(\"[%[%]%(%)\\n]\", \" \")) end\
-local function publish(src, req)\
-local name, acct = req.pkg, net.account(src)\
+local function store(acct, req, gh)\
+local name = req.pkg\
 if not net.label(name) then error(\"app names are one word: lowercase letters, digits or -\", 0) end\
 if official(name) and acct ~= DC then error(\"pognet* names are for pognet's own programs\", 0) end\
 if type(req.files) ~= \"table\" or next(req.files) == nil then error(\"no files\", 0) end\
@@ -1650,10 +1650,58 @@ if total > STORE_MAX then error(\"the app store is full\", 0) end\
 if mine >= PER and acct ~= DC then error(\"you already have \" .. PER .. \" apps\", 0) end\
 db.save(DIR .. name .. \".db\", req.files)\
 t[name] = { owner = old and old.owner or acct, desc = clean(req.desc ~= \"\" and req.desc or old and old.desc or \"\"):sub(1, 80), files = sums,\
-size = size, version = (old and old.version or 0) + 1, at = os.epoch(\"utc\"), downloads = old and old.downloads or 0 }\
+size = size, version = (old and old.version or 0) + 1, at = os.epoch(\"utc\"), downloads = old and old.downloads or 0, gh = gh }\
 print((\"published %s v%d (%s)\"):format(name, t[name].version, acct))\
 return { version = t[name].version }\
 end)\
+end\
+local function publish(src, req) return store(net.account(src), req) end\
+local REPO = settings.get(\"pog.apps.github\", \"ANRKJosh/cc-PogOS\")\
+local seen\
+local function fetch(url, headers)\
+local h, err = http.get(url, headers)\
+if not h then error(url .. \": \" .. tostring(err), 0) end\
+local d = h.readAll()\
+h.close()\
+return d\
+end\
+local function github()\
+local commit = fetch(\"https://api.github.com/repos/\" .. REPO .. \"/commits/HEAD\", { Accept = \"application/vnd.github.sha\" })\
+if not commit:match(\"^%x+$\") or commit == seen then return end\
+local tree = textutils.unserializeJSON(fetch(\"https://api.github.com/repos/\" .. REPO .. \"/git/trees/\" .. commit .. \"?recursive=1\"))\
+if type(tree) ~= \"table\" or type(tree.tree) ~= \"table\" or tree.truncated then error(\"can't read the repo's file list\", 0) end\
+local found = {}\
+for _, e in ipairs(tree.tree) do\
+local rest = e.type == \"blob\" and tostring(e.path):match(\"^apps/(.+)$\")\
+local name, p = rest and rest:match(\"^([^/]+)%.lua$\")\
+if name then p = name .. \".lua\" elseif rest then name, p = rest:match(\"^([^/]+)/(.+)$\") end\
+if name and net.label(name) and not official(name) and okPath(p) then\
+found[name] = found[name] or { shas = {}, paths = {} }\
+found[name].shas[p], found[name].paths[p] = e.sha, e.path\
+end\
+end\
+local cur = db.load(DB).apps or {}\
+for name, f in pairs(found) do\
+local x, same = cur[name], cur[name] and cur[name].gh and true\
+for p, sum in pairs(f.shas) do same = same and x.gh[p] == sum end\
+for p in pairs(x and x.gh or {}) do same = same and f.shas[p] ~= nil end\
+if x and x.owner ~= DC then print(\"github: skipped \" .. name .. \", \" .. x.owner .. \" has that name\")\
+elseif not same then\
+local files = {}\
+for p, path in pairs(f.paths) do files[p] = fetch(\"https://raw.githubusercontent.com/\" .. REPO .. \"/\" .. commit .. \"/\" .. path) end\
+local ok, err = pcall(store, DC, { pkg = name, files = files,\
+desc = (files[name .. \".lua\"] or \"\"):match(\"^%-%-%s*([^\\n]*)\") or \"from github.com/\" .. REPO }, f.shas)\
+print(ok and \"github: \" .. name .. \" updated\" or \"github: \" .. name .. \": \" .. err)\
+end\
+end\
+for name, x in pairs(cur) do\
+if x.gh and not found[name] then\
+apps(function(t) t[name] = nil end)\
+fs.delete(DIR .. name .. \".db\")\
+print(\"github: removed \" .. name)\
+end\
+end\
+seen = commit\
 end\
 local function page(path, q)\
 if path == \"/\" then\
@@ -1677,7 +1725,7 @@ return 200, (\"# %s\\n%s\\n\\nv%d by %s, %d downloads, %.1f KB\\nInstall: pogget
 end\
 return 404, \"No such page.\"\
 end\
-require(\"pog.rpc\").serve(s, {\
+local function serve() require(\"pog.rpc\").serve(s, {\
 list = function()\
 local out = {}\
 for n, x in pairs(db.load(DB).apps or {}) do out[n] = { owner = x.owner, desc = x.desc, version = x.version, downloads = x.downloads, size = x.size } end\
@@ -1704,6 +1752,14 @@ if type(data) == \"table\" and data.pogweb == \"get\" then\
 local path, qs = tostring(data.path or \"/\"):match(\"^([^?]*)%??(.*)$\")\
 local status, body = page(path, require(\"pog.page\").query(qs))\
 s:send(src, { pogweb = \"page\", path = data.path, status = status, body = body })\
+end\
+end) end\
+if REPO == \"\" or not http then return serve() end\
+parallel.waitForAny(serve, function()\
+while true do\
+local ok, err = pcall(github)\
+if not ok then print(\"github: \" .. tostring(err)) end\
+sleep(900)\
 end\
 end)\
 ",
@@ -2481,9 +2537,9 @@ end\
 ",
 }
 local roles = {
+  dc = { "pog/sha256.lua", "pog/chacha20.lua", "pog/net.lua", "pog/client.lua", "pog/rpc.lua", "pog/box.lua", "pog/e2e.lua", "pog/page.lua", "pog/db.lua", "pogsetup.lua", "pogping.lua", "pogbench.lua", "pogweb.lua", "pogserve.lua", "pogbank.lua", "pogmail.lua", "pogfiles.lua", "pogreg.lua", "pogshop.lua", "pogget.lua", "pogsite.lua", "pogchat.lua", "examples/forum.lua", "pogregd.lua", "pogbankd.lua", "pogmaild.lua", "pogfilesd.lua", "pogsearchd.lua", "pogappsd.lua", "pogsitesd.lua", "pogmarketd.lua", "pogchatd.lua" },
   customer = { "pog/sha256.lua", "pog/chacha20.lua", "pog/net.lua", "pog/client.lua", "pog/rpc.lua", "pog/box.lua", "pog/e2e.lua", "pog/page.lua", "pog/db.lua", "pogsetup.lua", "pogping.lua", "pogbench.lua", "pogweb.lua", "pogserve.lua", "pogbank.lua", "pogmail.lua", "pogfiles.lua", "pogreg.lua", "pogshop.lua", "pogget.lua", "pogsite.lua", "pogchat.lua", "examples/forum.lua" },
   pop = { "pog/sha256.lua", "pog/chacha20.lua", "pog/net.lua", "pog/db.lua", "pop.lua" },
-  dc = { "pog/sha256.lua", "pog/chacha20.lua", "pog/net.lua", "pog/client.lua", "pog/rpc.lua", "pog/box.lua", "pog/e2e.lua", "pog/page.lua", "pog/db.lua", "pogsetup.lua", "pogping.lua", "pogbench.lua", "pogweb.lua", "pogserve.lua", "pogbank.lua", "pogmail.lua", "pogfiles.lua", "pogreg.lua", "pogshop.lua", "pogget.lua", "pogsite.lua", "pogchat.lua", "examples/forum.lua", "pogregd.lua", "pogbankd.lua", "pogmaild.lua", "pogfilesd.lua", "pogsearchd.lua", "pogappsd.lua", "pogsitesd.lua", "pogmarketd.lua", "pogchatd.lua" },
 }
 -- (installer body, appended by tools/pack.lua after the files and roles tables)
 local SERVICES = { registry = "pogregd", bank = "pogbankd", mail = "pogmaild", files = "pogfilesd", search = "pogsearchd",

@@ -5133,7 +5133,7 @@ elseif not cmd then\
   local r, err = rpc.call(s, SITES, { op = \"list\" })\
   if not r then return print(err) end\
   for p, n in pairs(r.pages) do print((\"%s  %d bytes\"):format(p, n)) end\
-  print((\"%d of %d KB used. Site: %s\"):format(r.used // 1024, r.quota // 1024, home))\
+  print((\"%d of %d KB used. Site: %s\"):format(math.floor(r.used / 1024), math.floor(r.quota / 1024), home))\
 else\
   print(\"usage: pogsite [push [folder] | rm <page>]\")\
 end\
@@ -5271,7 +5271,7 @@ term.setBackgroundColour(colours.black)\
 term.clear()\
 term.setCursorPos(1, 1)\
 ",
-["pogos/files.txt"] = "build 2026-12-21 13:32\
+["pogos/files.txt"] = "build 2026-12-21 13:41\
 pog/box.lua f6b24f55cbd42722c34e41a6b0f20004d14b9efadca3589fed5a68e7a183b22a\
 pog/chacha20.lua a334b89415809e80d4bf56589c07dbb7804662516400a8f80c5b493d4a2e0ebd\
 pog/client.lua e94c416e98f82d3c2e65f79ab030bc106cd4f502593aa9a230c0910a8ecdf670\
@@ -5311,7 +5311,7 @@ pogos/bin/pogreg.lua 9f69ce9cec003f0928a443e89fb31a3d9bf3bdcaf637c15ce169ef93ce4
 pogos/bin/pogserve.lua 1ee1b53fa5c2dabb53ec17fa1be6d4249ecc008969a71383aa3f3314126ba726\
 pogos/bin/pogsetup.lua 7923ecd0d8db0cab64577a0d1beeb3ec7f40395bc5969595da0d341c55858e99\
 pogos/bin/pogshop.lua a37587dabdd7a6757b83bf008ab1b565cf0e75bee43e8352f904a92c23db03a6\
-pogos/bin/pogsite.lua e356699689053928117e3a6583792cf1ad86448725c3b2ca5c3d13191307ba62\
+pogos/bin/pogsite.lua 3cde40f230101bdb128345b63f10dac568fe9a5878a1ad44d20f706069ba12fb\
 pogos/bin/pogweb.lua dc750edceaf54daf990d5a5095761e321a2efb9a64d725a3610285a3c48881f2\
 ",
 }
