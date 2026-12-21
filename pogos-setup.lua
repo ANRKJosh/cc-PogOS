@@ -4996,8 +4996,8 @@ local function run(o)\
       return true\
     end\
     local ctrl = held[keys.leftCtrl] or held[keys.rightCtrl]\
-    if ctrl and (k == keys.delete and (held[keys.leftAlt] or held[keys.rightAlt]) or k == keys.escape and (held[keys.leftShift] or held[keys.rightShift])) then\
-      menu = false launch(\"taskmgr\") return true -- Ctrl+Alt+Del (CC has no Esc key: it closes the GUI)\
+    if ctrl and k == keys.delete and (held[keys.leftAlt] or held[keys.rightAlt] or held[keys.leftShift] or held[keys.rightShift]) then\
+      menu = false launch(\"taskmgr\") return true -- Ctrl+Shift+Del: the OS often eats Ctrl+Alt+Del, and CC has no Esc (it closes the GUI)\
     end\
     if held[keys.leftAlt] or held[keys.rightAlt] then\
       if k == keys.f4 then if focus then close(focus) end return true end\
@@ -6201,7 +6201,7 @@ term.setBackgroundColour(colours.black)\
 term.clear()\
 term.setCursorPos(1, 1)\
 ",
-["pogos/files.txt"] = "build 2026-12-21 16:23\
+["pogos/files.txt"] = "build 2026-12-21 16:45\
 pog/box.lua f6b24f55cbd42722c34e41a6b0f20004d14b9efadca3589fed5a68e7a183b22a\
 pog/chacha20.lua a334b89415809e80d4bf56589c07dbb7804662516400a8f80c5b493d4a2e0ebd\
 pog/client.lua e94c416e98f82d3c2e65f79ab030bc106cd4f502593aa9a230c0910a8ecdf670\
@@ -6230,7 +6230,7 @@ pogos/phone.lua 0bdd6d8ae84d19531245428f7e8887eb9475d5d22bc28925b0ce43329afaebd7
 pogos/setup.lua 2714470fa464cff094f3119b22f13e099b37087d4e446a1b522dfbac804aba1c\
 pogos/ui.lua c1e68c1095950e940a98458f9b64f67269f0a95bcfeff496b269a5174dc7ea93\
 pogos/update.lua 98eafd5f519e3ef4bde90e73afa8c475be334ad15fc58be4cc12eb8b15cd91fd\
-pogos/wm.lua 4b0b8672ecfb1e203b55bf5cdaf7a4e850f9ce18f176f352c6a87d703a71e853\
+pogos/wm.lua 5c139ba5fd2c48952eeaab82717d36753e8c860d92afdd2325d3653cb922e3cd\
 pog/page.lua 5970b1a1ba3d31c577648baef1ad364e4c09039c85d6be871bcb87d931346682\
 pog/rpc.lua fc1cb7352a5cb02b02c4a9b66cee86c209b8b0a2545c2aea73c7c268e501633c\
 pog/sha256.lua 03e71702708462e97eca3d2b529d980b8773fd37d1c3644a7604a7ceea844f9f\

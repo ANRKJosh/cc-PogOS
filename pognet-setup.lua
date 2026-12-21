@@ -1830,8 +1830,8 @@ if REPO == \"\" or not http then return serve() end\
 parallel.waitForAny(serve, function()\
 while true do\
 local ok, err = pcall(github)\
-if not ok then print(\"github: \" .. tostring(err)) end\
-sleep(900)\
+if not ok then print(\"github: \" .. tostring(err) .. \", trying again in 2 minutes\") end\
+sleep(ok and 900 or 120)\
 end\
 end)\
 ",
@@ -2610,8 +2610,8 @@ end\
 }
 local roles = {
   customer = { "pog/sha256.lua", "pog/chacha20.lua", "pog/net.lua", "pog/client.lua", "pog/rpc.lua", "pog/box.lua", "pog/e2e.lua", "pog/page.lua", "pog/db.lua", "pogsetup.lua", "pogping.lua", "pogbench.lua", "pogweb.lua", "pogserve.lua", "pogbank.lua", "pogmail.lua", "pogfiles.lua", "pogreg.lua", "pogshop.lua", "pogget.lua", "pogsite.lua", "pogchat.lua", "examples/forum.lua" },
-  pop = { "pog/sha256.lua", "pog/chacha20.lua", "pog/net.lua", "pog/db.lua", "pop.lua" },
   dc = { "pog/sha256.lua", "pog/chacha20.lua", "pog/net.lua", "pog/client.lua", "pog/rpc.lua", "pog/box.lua", "pog/e2e.lua", "pog/page.lua", "pog/db.lua", "pogsetup.lua", "pogping.lua", "pogbench.lua", "pogweb.lua", "pogserve.lua", "pogbank.lua", "pogmail.lua", "pogfiles.lua", "pogreg.lua", "pogshop.lua", "pogget.lua", "pogsite.lua", "pogchat.lua", "examples/forum.lua", "pogregd.lua", "pogbankd.lua", "pogmaild.lua", "pogfilesd.lua", "pogsearchd.lua", "pogappsd.lua", "pogsitesd.lua", "pogmarketd.lua", "pogchatd.lua" },
+  pop = { "pog/sha256.lua", "pog/chacha20.lua", "pog/net.lua", "pog/db.lua", "pop.lua" },
 }
 -- (installer body, appended by tools/pack.lua after the files and roles tables)
 local SERVICES = { registry = "pogregd", bank = "pogbankd", mail = "pogmaild", files = "pogfilesd", search = "pogsearchd",
