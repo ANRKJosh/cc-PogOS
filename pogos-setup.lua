@@ -734,6 +734,8 @@ local actions = {\
   end, function() return settings.get(\"pogos.wallpaper\", pogos.edition == \"server\" and \"server\" or \"bliss\") end },\
   { \"Wallpaper picture\", function()\
     -- A Paint picture (or any .nfp), from a path or downloaded from a URL into My Documents.\
+    -- Photos (JPEG, PNG) must be converted on a PC first: tools/img2nfp.py.\
+    local notPaint = \"Not a Paint picture: convert photos to .nfp with tools/img2nfp.py\"\
     local src = ask(\"File or URL:\", { default = pogos.home .. \"/Documents/\" })\
     if not src or src == \"\" then return end\
     local path = src\
@@ -743,6 +745,7 @@ local actions = {\
       if not r then msg = \"Download failed: \" .. tostring(err) return end\
       local body = r.readAll() or \"\"\
       r.close()\
+      if body:find(\"[^0-9a-f \\r\\n]\") then msg = notPaint return end\
       local n, base = 1, pogos.home .. \"/Documents/\" .. ((src:match(\"([%w%-_%.]+)$\") or \"wallpaper\"):gsub(\"%.nfp$\", \"\")) .. \".nfp\"\
       path = base\
       while fs.exists(path) do n = n + 1 path = base:gsub(\"%.nfp$\", \".\" .. n .. \".nfp\") end\
@@ -751,6 +754,10 @@ local actions = {\
       f.write(body) f.close()\
     end\
     if not fs.exists(path) or fs.isDir(path) then msg = \"No such file: \" .. path return end\
+    local f = fs.open(path, \"rb\")\
+    local bad = f and (f.readAll() or \"\"):find(\"[^0-9a-f \\r\\n]\")\
+    if f then f.close() end\
+    if bad then msg = notPaint return end\
     settings.set(\"pogos.wallpaper\", path)\
     settings.save()\
     pogos.settingsChanged()\
@@ -4574,8 +4581,10 @@ local function pictureWall(path)\
   local rows = {}\
   local f = fs.exists(path) and not fs.isDir(path) and fs.open(path, \"r\")\
   if not f then return nil end\
-  for l in ((f.readAll() or \"\") .. \"\\n\"):gmatch(\"(.-)\\r?\\n\") do rows[#rows + 1] = l end\
+  local text = f.readAll() or \"\"\
   f.close()\
+  if text:find(\"[^0-9a-f \\r\\n]\") then return nil end -- not Paint text (a JPEG, say): use the default\
+  for l in (text .. \"\\n\"):gmatch(\"(.-)\\r?\\n\") do rows[#rows + 1] = l end\
   while #rows > 0 and rows[#rows] == \"\" do rows[#rows] = nil end\
   local iw = 0\
   for _, l in ipairs(rows) do iw = math.max(iw, #l) end\
@@ -4833,14 +4842,20 @@ local function run(o)\
       d.lx = d.x - 4\
     end\
     local pick = settings.get(\"pogos.wallpaper\", edition == \"server\" and \"server\" or \"bliss\")\
-    local wall = o.safe and WALLPAPERS.safe or WALLPAPERS[pick] or pictureWall(pick) or WALLPAPERS.bliss\
+    local wall = o.safe and WALLPAPERS.safe or WALLPAPERS[pick] or pictureWall(pick) or WALLPAPERS[edition == \"server\" and \"server\" or \"bliss\"]\
     local PW, PH = W * 2, (H - 1) * 3\
-    desk = ui.sextants(W, H - 1, function(px, py)\
+    local function icon(px, py)\
       for _, d in ipairs(DESK) do\
         local c = ui.iconPixel(ui.ICONS[d.icon], d.x, d.y, px, py)\
         if c then return c end\
       end\
-      return wall(px, py, PW, PH)\
+    end\
+    desk = ui.sextants(W, H - 1, function(px, py)\
+      local c = icon(px, py)\
+      if c then return c end\
+      c = wall(px, py, PW, PH)\
+      if c:find(\"[048]\") and (icon(px - 1, py) or icon(px + 1, py) or icon(px, py - 1) or icon(px, py + 1)) then return \"7\" end -- outline: white icons vanish on light wallpaper\
+      return c\
     end)\
     if o.safe then\
       stamp(W - 9, 1, \"Safe Mode\", \"0\") stamp(1, H - 1, \"Safe Mode\", \"0\") stamp(W - 9, H - 1, \"Safe Mode\", \"0\")\
@@ -4855,7 +4870,7 @@ local function run(o)\
       if desk[y] then -- else the icon is below a short screen\
         local bg = deskSel == i and (\"b\"):rep(#s) or desk[y][3]:sub(x, x + #s - 1)\
         native.setCursorPos(x, y)\
-        native.blit(s, (\"0\"):rep(#s), bg)\
+        native.blit(s, (bg:gsub(\".\", function(c) return c:find(\"[048]\") and \"f\" or \"0\" end)), bg) -- black on light wallpaper\
       end\
     end\
     if deskDrag and deskDrag.mx then -- where the dragged icon will land\
@@ -6537,7 +6552,7 @@ term.setBackgroundColour(colours.black)\
 term.clear()\
 term.setCursorPos(1, 1)\
 ",
-["pogos/files.txt"] = "build 2026-12-21 17:41\
+["pogos/files.txt"] = "build 2026-12-21 18:27\
 pog/box.lua f6b24f55cbd42722c34e41a6b0f20004d14b9efadca3589fed5a68e7a183b22a\
 pog/chacha20.lua a334b89415809e80d4bf56589c07dbb7804662516400a8f80c5b493d4a2e0ebd\
 pog/client.lua e94c416e98f82d3c2e65f79ab030bc106cd4f502593aa9a230c0910a8ecdf670\
@@ -6547,7 +6562,7 @@ pog/net.lua 366ae24d2f4e5a415f32f3cbfb627f6466b34cb24d9a6733dfd20faa86c8157f\
 pogos/apps/about.lua 0a3d861f0401a22ad996bbb35faff55fd5a1cfcc228a8e682f3643cb37dba077\
 pogos/apps/bank.lua b9174102b29e4f297e623b7a72a02d123f627adc6f702d344fefcab80b7d5842\
 pogos/apps/cloud.lua 74bfdfd569f938a1a5aea4d06277374c36cc26bf24610dabbb7d8a37b6564da4\
-pogos/apps/control.lua 7d8e52df1445c646de877729442436d77f4ecb392eab63d9ffbb0f2dc35cd990\
+pogos/apps/control.lua 2a327410a67606e3394a314ec76ed18fbbbe65cdf916a43028105424c7d5e3e1\
 pogos/apps/explorer.lua 396bdb94592b5842774c0ce7197f4bfc72cf777e078c140fcad017d896b3d1a3\
 pogos/apps/files.lua b15533493dacab913e23354d44bf2c6cb343fa60b8cb444d334fc86577a9e836\
 pogos/apps/mail.lua 3e28232d37cdd10bfb65a0a59a512fb735a23896418798d35a37b7407d16086a\
@@ -6566,7 +6581,7 @@ pogos/phone.lua 0bdd6d8ae84d19531245428f7e8887eb9475d5d22bc28925b0ce43329afaebd7
 pogos/setup.lua 2714470fa464cff094f3119b22f13e099b37087d4e446a1b522dfbac804aba1c\
 pogos/ui.lua c1e68c1095950e940a98458f9b64f67269f0a95bcfeff496b269a5174dc7ea93\
 pogos/update.lua 98eafd5f519e3ef4bde90e73afa8c475be334ad15fc58be4cc12eb8b15cd91fd\
-pogos/wm.lua db1297d678cbe151fe0b844fce53acdc3eba9eac35706cb1b210fd42af3259c7\
+pogos/wm.lua e6c3e89fec57236ed3486f0880b9323b657d0e44077d0433c782f68188091fe7\
 pog/page.lua 3aa172afb895617d0c0fa71de6a88e14c0191bbe1805e0b79474301afc364f4b\
 pog/rpc.lua fc1cb7352a5cb02b02c4a9b66cee86c209b8b0a2545c2aea73c7c268e501633c\
 pog/sha256.lua 03e71702708462e97eca3d2b529d980b8773fd37d1c3644a7604a7ceea844f9f\
