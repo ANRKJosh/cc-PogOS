@@ -1,0 +1,25 @@
+# Put this in the apps repo as .github/workflows/apps-index.yml. After every push that changes apps/, it writes
+# apps.txt: the commit and every file under apps/. PogApps servers that can't reach api.github.com read it from
+# raw.githubusercontent.com instead.
+name: apps index
+on:
+  push:
+    branches: [main]
+    paths: ["apps/**"]
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency: apps-index
+jobs:
+  index:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - run: |
+          { echo "commit $(git rev-parse HEAD)"; git ls-tree -r HEAD -- apps; } > apps.txt
+          git add apps.txt
+          git diff --cached --quiet && exit 0 # nothing changed
+          git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" commit -m "Update apps.txt"
+          git push
