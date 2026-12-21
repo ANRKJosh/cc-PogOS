@@ -1745,23 +1745,30 @@ while true do\
 end\
 ",
 ["pogos/apps/update.lua"] = "-- PogOS Update: check an update server on pognet, download updates, restart to install. Automatic update settings.\
+-- With a source argument (pogos-setup.lua run inside PogOS), it installs that setup's build the same way instead.\
 package.path = \"/?.lua;\" .. package.path\
 local update = require(\"pogos.update\")\
+local bundle = ...\
 local ui = pogos.ui\
 local root = term.current()\
 \
 local MODES = { auto = \"Automatic\", notify = \"Notify only\", off = \"Off\" }\
 local ORDER = { auto = \"notify\", notify = \"off\", off = \"auto\" }\
-local todo, theirs, got, msg\
+local todo, theirs, got, msg, src\
 \
 local function server() return settings.get(\"pogos.updateServer\", \"update.dc.pognet\") end\
 \
 local function check()\
-  local s, e = pogos.net.session()\
-  if not s then msg = \"Offline: \" .. tostring(e) return end\
-  msg = \"Checking \" .. server() .. \"...\"\
   todo, theirs, got = nil, nil, nil\
-  local a, b, c = update.check(s, server())\
+  local a, b, c\
+  if bundle then src = bundle\
+  else\
+    local s, e = pogos.net.session()\
+    if not s then msg = \"Offline: \" .. tostring(e) return end\
+    msg = \"Checking \" .. server() .. \"...\"\
+    src, b = update.server(s, server())\
+  end\
+  if src then a, b, c = update.check(src) end\
   if not a then msg = \"Can't check: \" .. tostring(b) return end\
   todo, theirs, got, msg = a, b, c, nil\
 end\
@@ -1775,9 +1782,9 @@ local function draw()\
   ui.text(root, 2, 1, \"PogOS Update\", colors.white, colors.blue)\
   ui.icon(root, 2, 3, \"update\", colors.white)\
   ui.text(root, 8, 3, ui.trunc(\"Installed: build \" .. update.installed().build, w - 8), colors.black, colors.white)\
-  ui.text(root, 8, 4, ui.trunc(\"Server: \" .. server(), w - 8), colors.gray, colors.white)\
+  ui.text(root, 8, 4, ui.trunc(bundle and \"From: this Setup file\" or \"Server: \" .. server(), w - 8), colors.gray, colors.white)\
   ui.text(root, 8, 5, ui.trunc(fs.exists(update.KEY) and \"Signed updates only\" or \"Unsigned (no update key)\", w - 8), colors.gray, colors.white)\
-  buttons = { { ui.button(root, 2, h - 1, \"Check now\", colors.black, colors.lightGray), \"check\" } }\
+  buttons = { { ui.button(root, 2, h - 1, bundle and \"Check\" or \"Check now\", colors.black, colors.lightGray), \"check\" } }\
   local line, col = msg, colors.black\
   if update.staged() then\
     line, col = \"Updates are ready. Restart to install them.\", colors.green\
@@ -1786,7 +1793,7 @@ local function draw()\
     if #todo == 0 then line, col = \"PogOS is up to date.\", colors.green\
     else\
       line = (\"%d update(s) available (build %s)\"):format(#todo, theirs.build)\
-      buttons[#buttons + 1] = { ui.button(root, 14, h - 1, \"Download\", colors.white, colors.green), \"download\" }\
+      buttons[#buttons + 1] = { ui.button(root, 14, h - 1, bundle and \"Install\" or \"Download\", colors.white, colors.green), \"download\" }\
     end\
   end\
   for i, l in ipairs(ui.wrap(line or \"Not checked yet.\", w - 3)) do\
@@ -1798,24 +1805,23 @@ local function draw()\
   ui.text(root, 2, n and h - 4 or h - 3, n and \"Updates:\" or \"Automatic updates:\", colors.gray, colors.white)\
   local mode = settings.get(\"pogos.autoUpdate\", \"auto\")\
   buttons[#buttons + 1] = { ui.button(root, n and 11 or 21, n and h - 4 or h - 3, MODES[mode] or mode, colors.black, colors.lightGray), \"mode\" }\
-  buttons[#buttons + 1] = { ui.button(root, n and 2 or w - 7, n and h - 2 or h - 1, \"Server\", colors.black, colors.lightGray), \"server\" }\
+  if not bundle then buttons[#buttons + 1] = { ui.button(root, n and 2 or w - 7, n and h - 2 or h - 1, \"Server\", colors.black, colors.lightGray), \"server\" } end\
   ui.fill(root, 1, h, w, 1, colors.lightGray)\
 end\
 \
 local function download()\
-  local s, e = pogos.net.session()\
-  if not s then msg = \"Offline: \" .. tostring(e) return end\
   local w = root.getSize()\
-  local ok, err = update.download(s, server(), todo, theirs, got, function(i, n, p)\
+  local ok, err = update.download(src, todo, theirs, got, function(i, n, p)\
     ui.fill(root, 1, 7, w, 3, colors.white)\
-    ui.text(root, 2, 7, ui.trunc((\"Downloading %d of %d: %s\"):format(i, n, p), w - 2), colors.black, colors.white)\
+    ui.text(root, 2, 7, ui.trunc((bundle and \"Copying %d of %d: %s\" or \"Downloading %d of %d: %s\"):format(i, n, p), w - 2), colors.black, colors.white)\
     ui.fill(root, 2, 9, w - 3, 1, colors.lightGray)\
     ui.fill(root, 2, 9, math.max(1, math.floor((w - 3) * i / n)), 1, colors.lime)\
   end)\
   if not ok then msg = \"Download failed: \" .. tostring(err) end\
 end\
 \
-pogos.setTitle(\"PogOS Update\")\
+pogos.setTitle(bundle and \"PogOS Setup\" or \"PogOS Update\")\
+if bundle then check() end\
 while true do\
   draw()\
   local ev, _, x, y = os.pullEvent()\
@@ -2760,9 +2766,18 @@ return { run = run }\
 local t = term.current()\
 if not t.isColour() then return printError(\"PogOS needs an Advanced Computer.\") end\
 local W, H = t.getSize()\
+local files = FILES -- nil when run from an installed copy\
+-- Inside PogOS (e.g. the Terminal): install this build as an update, like one from the update server:\
+-- staged, applied at restart, undoable, settings and users kept. It uses this bundle's own Update code.\
+if pogos then\
+  if not files then return printError(\"This is the installed copy. Run a downloaded pogos-setup.lua to update.\") end\
+  package.path = \"/?.lua;\" .. package.path\
+  local function chunk(p) return assert(load(files[p], \"@/\" .. p, \"t\", _ENV)) end\
+  package.loaded[\"pogos.update\"] = chunk(\"pogos/update.lua\")()\
+  return chunk(\"pogos/apps/update.lua\")(package.loaded[\"pogos.update\"].bundle(files))\
+end\
 if W < 26 or H < 19 then return printError(\"PogOS needs a 26x19 screen or bigger: use an Advanced Computer or Advanced Pocket Computer.\") end\
 local phone = W < 39 -- pocket computer: PogOS Mobile\
-local files = FILES -- nil when run from an installed copy\
 \
 -- Text-mode part (looks like the blue setup screens), drawn with the normal palette.\
 local function screen(title, body, keyhelp)\
@@ -3311,34 +3326,46 @@ local function fetch(s, server, p)\
   return table.concat(parts)\
 end\
 \
--- Which files differ from the server's. Returns paths, server manifest, { list, sig }; or nil, reason.\
-function M.check(s, server)\
+-- Where a build comes from: { list = files.txt text, signed, get(path) -> data | nil, reason }.\
+-- An update server on pognet: returns a source, or nil, reason.\
+function M.server(s, server)\
   local r, err = rpc.call(s, server, { op = \"pogos_manifest\" }, 10)\
   if not r then return nil, err end\
-  local key, sig = read(M.KEY), nil\
+  return { list = r.list, signed = r.signed, get = function(p) return fetch(s, server, p) end }\
+end\
+\
+-- A setup bundle's FILES table (pogos-setup.lua run inside PogOS installs itself as an update).\
+function M.bundle(files)\
+  return { list = files[M.LIST], signed = files[M.SIG] ~= nil, get = function(p) return files[p], \"missing \" .. p end }\
+end\
+\
+-- Which files differ from the source's build. Returns paths, its manifest, { list, sig }; or nil, reason.\
+function M.check(src)\
+  if type(src.list) ~= \"string\" then return nil, \"no files.txt in that build\" end\
+  local key, sig, err = read(M.KEY), nil, nil\
   if key then\
-    if not r.signed then return nil, \"the update server's build is not signed\" end\
-    sig, err = fetch(s, server, M.SIG)\
+    if not src.signed then return nil, \"that build isn't signed\" end\
+    sig, err = src.get(M.SIG)\
     if not sig then return nil, err end\
-    if not M.verify(r.list, sig, key) then return nil, \"the update server's build has a bad signature\" end\
+    if not M.verify(src.list, sig, key) then return nil, \"bad signature on that build\" end\
     local mine = M.leaf(read(M.SIG))\
-    if mine and M.leaf(sig) < mine then return nil, \"the update server has an older build than this computer\" end\
+    if mine and M.leaf(sig) < mine then return nil, \"that build is older than this computer's\" end\
   end\
-  local theirs, mine, todo = M.parse(r.list), M.installed(), {}\
+  local theirs, mine, todo = M.parse(src.list), M.installed(), {}\
   for p, h in pairs(theirs.files) do\
-    if not M.allowed(p) then return nil, \"the update server offered a file outside PogOS: \" .. tostring(p) end\
+    if not M.allowed(p) then return nil, \"that build has a file outside PogOS: \" .. tostring(p) end\
     if mine.files[p] ~= h or not fs.exists(p) then todo[#todo + 1] = p end\
   end\
   table.sort(todo)\
-  return todo, theirs, { list = r.list, sig = sig }\
+  return todo, theirs, { list = src.list, sig = sig }\
 end\
 \
 -- Fetch and stage the files; progress(i, n, path). Returns true, or nil, reason (nothing half-staged is used).\
-function M.download(s, server, todo, theirs, got, progress)\
+function M.download(src, todo, theirs, got, progress)\
   fs.delete(M.STAGE)\
   for i, p in ipairs(todo) do\
     if progress then progress(i, #todo, p) end\
-    local data, err = fetch(s, server, p)\
+    local data, err = src.get(p)\
     if not data then fs.delete(M.STAGE) return nil, err end\
     if sha.digest(data) ~= theirs.files[p] then fs.delete(M.STAGE) return nil, p .. \" is damaged (hash mismatch)\" end\
     write(fs.combine(M.STAGE, p), data)\
@@ -3409,9 +3436,11 @@ function M.background(notify)\
     local s = pogos.net.session()\
     if mode ~= \"off\" and s and not M.staged() then\
       local server = settings.get(\"pogos.updateServer\", \"update.dc.pognet\")\
-      local todo, theirs, got = M.check(s, server)\
+      local src = M.server(s, server)\
+      local todo, theirs, got\
+      if src then todo, theirs, got = M.check(src) end\
       if todo and #todo > 0 then\
-        if mode == \"auto\" and M.download(s, server, todo, theirs, got) then\
+        if mode == \"auto\" and M.download(src, todo, theirs, got) then\
           notify(\"Updates are ready\", \"Restart to finish installing \" .. #todo .. \" update(s).\", \"update\")\
         else\
           notify(\"Updates are available\", #todo .. \" update(s) for PogOS. Click here to install.\", \"update\")\
@@ -5242,7 +5271,7 @@ term.setBackgroundColour(colours.black)\
 term.clear()\
 term.setCursorPos(1, 1)\
 ",
-["pogos/files.txt"] = "build 2026-12-21 12:55\
+["pogos/files.txt"] = "build 2026-12-21 13:32\
 pog/box.lua f6b24f55cbd42722c34e41a6b0f20004d14b9efadca3589fed5a68e7a183b22a\
 pog/chacha20.lua a334b89415809e80d4bf56589c07dbb7804662516400a8f80c5b493d4a2e0ebd\
 pog/client.lua e94c416e98f82d3c2e65f79ab030bc106cd4f502593aa9a230c0910a8ecdf670\
@@ -5260,13 +5289,13 @@ pogos/apps/messenger.lua 214828bdbfd76a1189630499438bed12f2317612c44d7dd3e711471
 pogos/apps/network.lua 69c8f417881eb9d73b8e51a21fc01e0c8c0fa9a1c9791fca6dc1231a8a4c2aa4\
 pogos/apps/server.lua a8aa4609a5098d4acbdb8d016a686d6463fb1cbb1b4ad13be354fd1de4268187\
 pogos/apps/store.lua 00b504bc88101dc3a4e5470bc71f3f637705e42a03e33fa20d293cd0efd45718\
-pogos/apps/update.lua 3e72f49fdb704501974d94cd147485992954af373b56e9f1e829b7cf7aec3533\
+pogos/apps/update.lua d5710b3dcdd7dde2113d4dd912e59d0d4b2993bad8a68e7f72dc1baecf35d5d9\
 pogos/boot.lua c4b5a5aabbd0f115adfba012588b14988a59fdc65f970cdf4cc76a3262a2e76f\
 pogos/netd.lua ea9facbb86d64bdaca38e93a5866be4c19ea2c6cf7d45b6fa6b1f8046379735a\
 pogos/phone.lua b9b11e6dba4d077cf7d355c8afd8db064e63af51324563cea402aaee91626745\
-pogos/setup.lua a776b683f88d026fa5aa7e9e3776810620131e68613f8b261cb25d6dc7fc9dc8\
+pogos/setup.lua 5d93e1a6f5301ec1c2f91359e988fcb4be83e0dff7cc50387e04640249bc0ac6\
 pogos/ui.lua 2f2a11b13979a73e3bfa3b67f92732a28da249303453988b684d9c04c7f67431\
-pogos/update.lua f5bc8166ecdf3cfb902d66eb663d285b2656bebc79d0d3cbfe1e9c1b756576ac\
+pogos/update.lua c69a89e7210df267f2c634f95fbc6e2bdd3cfd01e8e1187cb840022d7b5fda84\
 pogos/wm.lua 44035a2d2e48f167e64a629df79f2fe87a8141818350c07cf52b515acd8e45f3\
 pog/page.lua 5970b1a1ba3d31c577648baef1ad364e4c09039c85d6be871bcb87d931346682\
 pog/rpc.lua fc1cb7352a5cb02b02c4a9b66cee86c209b8b0a2545c2aea73c7c268e501633c\
@@ -5291,9 +5320,18 @@ pogos/bin/pogweb.lua dc750edceaf54daf990d5a5095761e321a2efb9a64d725a3610285a3c48
 local t = term.current()
 if not t.isColour() then return printError("PogOS needs an Advanced Computer.") end
 local W, H = t.getSize()
+local files = FILES -- nil when run from an installed copy
+-- Inside PogOS (e.g. the Terminal): install this build as an update, like one from the update server:
+-- staged, applied at restart, undoable, settings and users kept. It uses this bundle's own Update code.
+if pogos then
+  if not files then return printError("This is the installed copy. Run a downloaded pogos-setup.lua to update.") end
+  package.path = "/?.lua;" .. package.path
+  local function chunk(p) return assert(load(files[p], "@/" .. p, "t", _ENV)) end
+  package.loaded["pogos.update"] = chunk("pogos/update.lua")()
+  return chunk("pogos/apps/update.lua")(package.loaded["pogos.update"].bundle(files))
+end
 if W < 26 or H < 19 then return printError("PogOS needs a 26x19 screen or bigger: use an Advanced Computer or Advanced Pocket Computer.") end
 local phone = W < 39 -- pocket computer: PogOS Mobile
-local files = FILES -- nil when run from an installed copy
 
 -- Text-mode part (looks like the blue setup screens), drawn with the normal palette.
 local function screen(title, body, keyhelp)
