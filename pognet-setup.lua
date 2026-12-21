@@ -779,7 +779,20 @@ if not cmd then\
 local r = call({ op = \"list\" })\
 if not r then return end\
 for _, f in ipairs(r.files) do print(f.name, f.size) end\
-print((\"%d of %d KB used\"):format(math.ceil(r.used / 1024), r.quota / 1024))\
+print((\"%d of %d KB used, %s plan%s\"):format(math.ceil(r.used / 1024), r.quota / 1024, r.plan or \"free\",\
+r.expires and os.date(\" until %Y-%m-%d\", math.floor(r.expires / 1000)) or \"\"))\
+elseif cmd == \"plans\" or cmd == \"buy\" and a then\
+local r = call({ op = \"plans\" })\
+if not r then return end\
+for _, p in ipairs(r.plans) do\
+if cmd == \"plans\" then print((\"%s%s: %d KB, %s\"):format(p.id, p.id == r.current and \"*\" or \"\", p.quota / 1024,\
+p.price > 0 and p.price .. \" pog per \" .. p.days .. \" days\" or \"free\"))\
+elseif p.id == a and p.price > 0 then\
+local ok, err = rpc.call(s, net.service(\"bank\"), { op = \"pay\", to = FILES, amount = p.price, memo = \"plan:\" .. p.id }, 10)\
+return print(ok and (\"paid %d pog: %s plan for %d days\"):format(p.price, p.name, p.days) or \"failed: \" .. err)\
+end\
+end\
+if cmd == \"buy\" then print(\"no plan to buy called \" .. a) end\
 elseif cmd == \"put\" and a then\
 local f = fs.open(shell and shell.resolve(a) or a, \"r\")\
 if not f then return print(\"no such file: \" .. a) end\
@@ -800,7 +813,7 @@ print(\"saved \" .. (b or a))\
 elseif cmd == \"rm\" and a then\
 if call({ op = \"del\", name = a }) then print(\"removed \" .. a) end\
 else\
-print(\"usage: pogfiles [put <file> [name] | get <name> [file] | rm <name>]\")\
+print(\"usage: pogfiles [put <file> [name] | get <name> [file] | rm <name> | plans | buy <plan>]\")\
 end\
 ",
 ["pogreg.lua"] = "local net = require(\"pog.net\")\
@@ -1417,34 +1430,77 @@ end,\
 ",
 ["pogfilesd.lua"] = "local net = require(\"pog.net\")\
 local db = require(\"pog.db\")\
-local QUOTA = 64 * 1024\
+local DAY, META = 86400000, \"/pog/files.db\"\
+local PLANS = settings.get(\"pog.files.plans\", {\
+{ id = \"free\", name = \"Free\", quota = 64 * 1024, price = 0 },\
+{ id = \"plus\", name = \"Plus\", quota = 192 * 1024, price = 2, days = 30 },\
+{ id = \"pro\", name = \"Pro\", quota = 384 * 1024, price = 5, days = 30 },\
+})\
 local s = assert(require(\"pog.client\").connect({ host = \"files\" }))\
+local BANK = net.service(\"bank\")\
 print(\"files up as \" .. s.name)\
 local function store(src, f) return db.update(\"/pog/files/\" .. net.account(src) .. \".db\", f) end\
 local function okName(n) return type(n) == \"string\" and #n <= 64 and n:match(\"^[%w%-_%.]+$\") ~= nil end\
 local function used(t) local n = 0 for _, v in pairs(t) do n = n + #textutils.serialize(v) end return n end\
+local function plan(id) for _, p in ipairs(PLANS) do if p.id == id then return p end end end\
+local function current(acct)\
+local m = (db.load(META).accts or {})[acct]\
+local p = m and m.expires > os.epoch(\"utc\") and plan(m.plan)\
+if p then return p, m.expires end\
+return PLANS[1]\
+end\
+local function paid(m)\
+local refund = db.update(META, function(t)\
+if m.id <= (t.lastPaid or 0) then return end\
+t.lastPaid = m.id\
+local p = plan(tostring(m.memo):match(\"^plan:([%w%-_]+)$\"))\
+if not p or not p.days or m.amount ~= p.price then return m.amount end\
+t.accts = t.accts or {}\
+local old, now = t.accts[m.from], os.epoch(\"utc\")\
+local from = old and old.plan == p.id and old.expires > now and old.expires or now\
+t.accts[m.from] = { plan = p.id, expires = from + p.days * DAY }\
+print((\"%s bought %s until %s\"):format(m.from, p.id, os.date(\"%Y-%m-%d\", math.floor(t.accts[m.from].expires / 1000))))\
+end)\
+if refund then\
+print(\"refunding \" .. refund .. \" to \" .. m.from)\
+s:send(BANK, { op = \"pay\", id = \"files-r\" .. m.id, to = m.from, amount = refund, memo = \"files refund #\" .. m.id })\
+end\
+end\
 require(\"pog.rpc\").serve(s, {\
 put = function(src, req)\
 if not okName(req.name) or type(req.data) ~= \"table\" then error(\"bad file name (letters, digits, - _ . only)\", 0) end\
+local quota = current(net.account(src)).quota\
 return store(src, function(t)\
 local old = t[req.name]\
+local grow = #textutils.serialize(req.data) - (old and #textutils.serialize(old) or 0)\
+if grow > 0 and grow + 8 * 1024 > fs.getFreeSpace(\"/pog\") then error(\"the file server is full\", 0) end\
 t[req.name] = req.data\
-if used(t) > QUOTA then t[req.name] = old error(\"over your \" .. QUOTA / 1024 .. \" KB quota\", 0) end\
-return { used = used(t), quota = QUOTA }\
+if grow > 0 and used(t) > quota then t[req.name] = old error(\"over your \" .. math.floor(quota / 1024) .. \" KB quota\", 0) end\
+return { used = used(t), quota = quota }\
 end)\
 end,\
 get = function(src, req)\
 return store(src, function(t) if not t[req.name] then error(\"no such file\", 0) end return { data = t[req.name] } end)\
 end,\
 list = function(src)\
+local p, expires = current(net.account(src))\
 return store(src, function(t)\
 local out = {} for name, v in pairs(t) do out[#out + 1] = { name = name, size = #textutils.serialize(v) } end\
 table.sort(out, function(a, b) return a.name < b.name end)\
-return { files = out, used = used(t), quota = QUOTA }\
+return { files = out, used = used(t), quota = p.quota, plan = p.id, expires = expires }\
 end)\
 end,\
 del = function(src, req) return store(src, function(t) t[req.name] = nil end) end,\
-})\
+plans = function(src)\
+local p, expires = current(net.account(src))\
+return { plans = PLANS, current = p.id, expires = expires }\
+end,\
+}, function(src, data)\
+if src == BANK and type(data) == \"table\" and data.bank == \"paid\" and data.to == s.name and type(data.id) == \"number\"\
+and type(data.amount) == \"number\" then\
+paid(data)\
+end\
+end)\
 ",
 ["pogsearchd.lua"] = "local net = require(\"pog.net\")\
 local page = require(\"pog.page\")\
@@ -1456,7 +1512,8 @@ local s = assert(require(\"pog.client\").connect({ host = \"search\" }))\
 local idx = db.load(DB)\
 idx.pages, idx.queue, idx.banned = idx.pages or {}, idx.queue or {}, idx.banned or {}\
 local pages, queue, banned = idx.pages, idx.queue, idx.banned\
-local dirty, saveAt, nextCrawl, pending = false, 0, 0, nil\
+local dirty, saveAt, nextCrawl, nextSeed, pending = false, 0, 0, 0, nil\
+local REG, SITES = net.service(\"registry\"), net.service(\"sites\")\
 print(\"search up as \" .. s.name)\
 local function canon(address)\
 local host, path = page.split(address)\
@@ -1464,7 +1521,9 @@ if not host then return nil end\
 return path == \"/\" and host or host .. path, host, path\
 end\
 local function clean(t) return (tostring(t):gsub(\"[%[%]%(%)\\n]\", \" \"):gsub(\"%s+\", \" \"):match(\"^ ?(.-) ?$\")) end\
-local function hostOf(a) return a:match(\"^[^/]+\") end\
+local function hostOf(a)\
+return a:sub(1, #SITES + 1) == SITES .. \"/\" and a:match(\"^[^/]+/[^/]+\") or a:match(\"^[^/]+\")\
+end\
 local function count(host)\
 local n = 0\
 for a in pairs(pages) do if hostOf(a) == host then n = n + 1 end end\
@@ -1515,6 +1574,13 @@ if gone or not p then return drop(a) end\
 p.fails, p.at = p.fails + 1, os.epoch(\"utc\")\
 if p.fails >= FAILS then drop(a) end\
 dirty = true\
+end\
+local function seed()\
+for _, svc in ipairs({ \"sites\", \"apps\", \"market\", \"chat\" }) do\
+local a = canon(net.service(svc))\
+if a and not queued(a) then queue[#queue + 1] = a end\
+end\
+s:send(REG, { op = \"aliases\", id = \"seed\" })\
 end\
 local function crawl()\
 local a = table.remove(queue, 1)\
@@ -1597,6 +1663,8 @@ elseif p and src == p.host and data.pogweb == \"page\" and data.path == p.path t
 if data.status == 200 and type(data.body) == \"string\" then index(p.a, p.host, data.body)\
 else failed(p.a, data.status == 404) end\
 pending = nil\
+elseif src == REG and type(data.aliases) == \"table\" then\
+for _, x in pairs(data.aliases) do if type(x) == \"table\" then want(tostring(x.to)) end end\
 elseif p and kind == \"err\" and data.dst == p.host then\
 failed(p.a)\
 pending = nil\
@@ -1604,6 +1672,7 @@ end\
 end\
 local now = os.clock()\
 if pending and now > pending.deadline then failed(pending.a) pending = nil end\
+if now >= nextSeed then nextSeed = now + 600 seed() end\
 if not pending and now >= nextCrawl then nextCrawl = now + EVERY crawl() end\
 if dirty and now >= saveAt then db.save(DB, idx) dirty, saveAt = false, now + 60 end\
 end\
@@ -1667,7 +1736,8 @@ return d\
 end\
 local function github()\
 local commit = fetch(\"https://api.github.com/repos/\" .. REPO .. \"/commits/HEAD\", { Accept = \"application/vnd.github.sha\" })\
-if not commit:match(\"^%x+$\") or commit == seen then return end\
+commit = commit:match(\"^%s*(%x+)%s*$\") or error(\"odd answer for the latest commit: \" .. commit:sub(1, 40), 0)\
+if commit == seen then return end\
 local tree = textutils.unserializeJSON(fetch(\"https://api.github.com/repos/\" .. REPO .. \"/git/trees/\" .. commit .. \"?recursive=1\"))\
 if type(tree) ~= \"table\" or type(tree.tree) ~= \"table\" or tree.truncated then error(\"can't read the repo's file list\", 0) end\
 local found = {}\
@@ -1701,6 +1771,8 @@ fs.delete(DIR .. name .. \".db\")\
 print(\"github: removed \" .. name)\
 end\
 end\
+local n = 0 for _ in pairs(found) do n = n + 1 end\
+print((\"github: %s at %s, %d apps\"):format(REPO, commit:sub(1, 7), n))\
 seen = commit\
 end\
 local function page(path, q)\
@@ -2547,7 +2619,7 @@ local SERVICES = { registry = "pogregd", bank = "pogbankd", mail = "pogmaild", f
 local ALL = { "registry", "bank", "mail", "files", "search", "apps", "sites", "market", "chat" }
 -- /apps/<app> on the shell path; pogget update at boot (`set pog.autoupdate off` to stop)
 local APPS = 'if fs.isDir("/apps") then for _, d in ipairs(fs.list("/apps")) do shell.setPath(shell.path() .. ":/apps/" .. d) end end\n'
-  .. 'if settings.get("pog.autoupdate") ~= "off" and settings.get("pog.user") then shell.run("pogget update") end\n'
+  .. 'if settings.get("pog.autoupdate") ~= "off" and settings.get("pog.user") and not (fs.exists("/startup/pognet.lua") and fs.open("/startup/pognet.lua", "r").readAll():find("pogappsd")) then shell.run("pogget update") end\n' -- the store\'s own computer: not up yet, publish updates it
 local STARTUP = { pop = 'shell.run("pop")\n' }
 local NEXT = {
   customer = { "Next: run pogsetup. Then try pogweb, pogchat, pogget, pogbank, pogmail.",
@@ -2582,6 +2654,9 @@ end
 -- publish: upload this installer's programs to PogApps, so every pognet computer updates to them.
 -- Run on a DC computer logged in as the DC account (pogsetup).
 if role == "publish" then
+  for _, p in ipairs(roles.dc) do -- this DC computer too: it can't pogget from itself at boot
+    if fs.exists("/" .. p) then local f = fs.open("/" .. p, "w") f.write(files[p]) f.close() end
+  end
   package.path = "/?.lua;" .. package.path
   local s = assert(require("pog.client").connect())
   local apps, inCustomer = require("pog.net").service("apps"), {}
@@ -2593,7 +2668,7 @@ if role == "publish" then
     local r, err = require("pog.rpc").call(s, apps, { op = "publish", pkg = name, files = t, desc = "pognet's own programs" }, 20)
     print(r and ("published %s v%d"):format(name, r.version) or ("%s failed: %s"):format(name, err))
   end
-  return
+  return print("This computer has the new files too: reboot it.")
 end
 
 if role == "dc" then -- dc [registry|bank|mail|...]: one service per computer spreads the load
