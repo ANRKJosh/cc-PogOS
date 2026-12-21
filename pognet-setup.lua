@@ -341,24 +341,30 @@ end\
 function page.resolve(host, target) return target:sub(1, 1) == \"/\" and host .. target or target end\
 function page.layout(text, w)\
 local lines, links = {}, {}\
-for raw in (text:gsub(\"\\r\", \"\") .. \"\\n\"):gmatch(\"(.-)\\n\") do\
-local heading = raw:match(\"^#+%s*(.*)$\")\
-local src, cells, pos = heading or raw, {}, 1\
+local function add(cells, s, id, dim)\
+for c in s:gmatch(\".\") do cells[#cells + 1] = { c, id, dim } end\
+end\
+local function inline(src)\
+local cells, pos = {}, 1\
 while true do\
 local a, b, label, target = src:find(\"%[([^%]]*)%]%(([^%)]*)%)\", pos)\
-for c in src:sub(pos, (a or #src + 1) - 1):gmatch(\".\") do cells[#cells + 1] = { c } end\
-if not a then break end\
-local input = label:match(\"^%?(.*)$\")\
-links[#links + 1] = { target = target, input = input ~= nil or nil }\
-label = input or label\
-for c in label:gmatch(\".\") do cells[#cells + 1] = { c, #links } end\
+local plain, p = src:sub(pos, (a or #src + 1) - 1), 1\
+for x, dim, y in plain:gmatch(\"()~([^~]+)~()\") do add(cells, plain:sub(p, x - 1)) add(cells, dim, nil, \"dim\") p = y end\
+add(cells, plain:sub(p))\
+if not a then return cells end\
+local bang, ask, rest = label:match(\"^(!?)(%??)(.*)$\")\
+links[#links + 1] = { target = target, input = ask == \"?\" or nil, button = bang == \"!\" or nil }\
+add(cells, bang == \"!\" and \" \" .. rest .. \" \" or rest, #links)\
 pos = b + 1\
 end\
+end\
+local function emit(kind, cells, indent, alt)\
 local i = 1\
 repeat\
-local j = math.min(#cells, i + w - 1)\
+local j = math.min(#cells, i + w - 1 - (i > 1 and indent or 0))\
 if j < #cells then for k = j, i + 1, -1 do if cells[k][1] == \" \" then j = k break end end end\
-local line = { heading = heading ~= nil, cells = {} }\
+local line = { kind = kind, heading = kind == \"h1\" or kind == \"h2\", alt = alt, cells = {} }\
+for _ = 1, i > 1 and indent or 0 do line.cells[#line.cells + 1] = { \" \" } end\
 for k = i, j do\
 line.cells[#line.cells + 1] = cells[k]\
 local id = cells[k][2]\
@@ -368,6 +374,60 @@ lines[#lines + 1] = line\
 i = j + 1\
 until i > #cells\
 end\
+local rows = {}\
+local function flush()\
+if #rows == 0 then return end\
+local widths, total = {}, -1\
+for _, r in ipairs(rows) do for c, cells in ipairs(r) do widths[c] = math.max(widths[c] or 0, #cells) end end\
+for _, n in ipairs(widths) do total = total + n + 1 end\
+while total > w do\
+local big = 1\
+for c, n in ipairs(widths) do if n > widths[big] then big = c end end\
+if widths[big] <= 3 then break end\
+widths[big], total = widths[big] - 1, total - 1\
+end\
+local body = 0\
+for _, r in ipairs(rows) do\
+local cells = {}\
+for c, width in ipairs(widths) do\
+for k = 1, width do cells[#cells + 1] = (r[c] or {})[k] or { \" \" } end\
+if c < #widths then cells[#cells + 1] = { \" \" } end\
+end\
+while #cells > w do table.remove(cells) end\
+body = r.head and body or body + 1\
+emit(r.head and \"head\" or \"row\", cells, 0, not r.head and body % 2 == 0 or nil)\
+end\
+rows = {}\
+end\
+for raw in (text:gsub(\"\\r\", \"\") .. \"\\n\"):gmatch(\"(.-)\\n\") do\
+local row = raw:match(\"^%s*|(.*)$\")\
+if row and row:find(\"-\", 1, true) and row:match(\"^[%s|:%-]+$\") then\
+if #rows > 0 then rows[#rows].head = true end\
+elseif row then\
+local r = {}\
+for cell in (row:gsub(\"|%s*$\", \"\") .. \"|\"):gmatch(\"([^|]*)|\") do r[#r + 1] = inline(cell:match(\"^%s*(.-)%s*$\")) end\
+rows[#rows + 1] = r\
+else\
+flush()\
+local h, title = raw:match(\"^(#+)%s*(.*)$\")\
+local item = raw:match(\"^%s*[%*%-]%s+(.*)$\")\
+if h then emit(#h == 1 and \"h1\" or \"h2\", inline(title), 0)\
+elseif raw:match(\"^%s*%-%-%-+%s*$\") then\
+local cells = {} for k = 1, w do cells[k] = { \"\\140\" } end\
+lines[#lines + 1] = { kind = \"rule\", heading = false, cells = cells }\
+elseif item then\
+local cells = inline(item)\
+table.insert(cells, 1, { \" \" }) table.insert(cells, 1, { \"\\7\" })\
+emit(\"item\", cells, 2)\
+elseif raw:match(\"^>\") then\
+local cells = inline(raw:match(\"^>%s?(.*)$\"))\
+table.insert(cells, 1, { \" \" })\
+emit(\"quote\", cells, 1)\
+else emit(nil, inline(raw), 0) end\
+end\
+end\
+flush()\
+for _, l in ipairs(links) do l.line = l.line or #lines end\
 return lines, links\
 end\
 function page.pay(target)\
@@ -557,20 +617,22 @@ addr = address\
 show(fetch(real))\
 end\
 local function clamp(v) return math.max(0, math.min(v, #lines - (h - 2))) end\
+local LOOK = { h1 = { \"0\", \"b\" }, h2 = { \"b\", \"0\" }, rule = { \"8\", \"0\" }, quote = { \"f\", \"8\" }, head = { \"0\", \"7\" } }\
 local function draw()\
 bar(1, \" \" .. (addr or \"\"))\
 for row = 1, h - 2 do\
-local line = lines[scroll + row]\
+local line = lines[scroll + row] or { cells = {} }\
+local look = LOOK[line.kind] or { \"f\", line.alt and \"8\" or \"0\" }\
 local text, fg, bg = {}, {}, {}\
-for _, cell in ipairs(line and line.cells or {}) do\
-local picked = cell[2] and cell[2] == sel\
+for _, cell in ipairs(line.cells) do\
+local id = cell[2]\
 text[#text + 1] = cell[1]\
-fg[#fg + 1] = picked and \"f\" or cell[2] and \"3\" or line.heading and \"4\" or \"0\"\
-bg[#bg + 1] = picked and \"3\" or \"f\"\
+fg[#fg + 1] = id == sel and id and \"f\" or id and (links[id].button and \"0\" or \"b\") or cell[3] and \"7\" or look[1]\
+bg[#bg + 1] = id == sel and id and \"4\" or id and links[id].button and \"d\" or look[2]\
 end\
 local pad = w - #text\
 term.setCursorPos(1, row + 1)\
-term.blit(table.concat(text) .. (\" \"):rep(pad), table.concat(fg) .. (\"0\"):rep(pad), table.concat(bg) .. (\"f\"):rep(pad))\
+term.blit(table.concat(text) .. (\" \"):rep(pad), table.concat(fg) .. look[1]:rep(pad), table.concat(bg) .. look[2]:rep(pad))\
 end\
 bar(h, \" g go  b back  r reload  tab/enter link  q quit\")\
 end\
@@ -882,20 +944,21 @@ out[1] = \"# Your orders\"\
 for code, o in pairs(t.orders) do\
 if o.acct == net.account(src) then out[#out + 1] = (\"code %s: %d x %s, type it at the shop to collect\"):format(code, o.qty, label(t, o.item)) end\
 end\
-if #out == 1 then out[2] = \"None waiting.\" end\
-out[#out + 1] = \"[Back to the shop](/)\"\
+if #out == 1 then out[2] = \"~None waiting.~\" end\
+out[#out + 1] = \"\"\
+out[#out + 1] = \"[!Back to the shop](/)\"\
 else\
 local n = inStock()\
 out[1] = \"# Shop at \" .. s.name\
 for name, it in pairs(t.items) do\
-local line = (\"%s: %d pog each, %d in stock\"):format(label(t, name), it.price, n[name] or 0)\
+local line = (\"* %s: %d pog each, %d in stock \"):format(label(t, name), it.price, n[name] or 0)\
 for _, q in ipairs({ 1, 16, 64 }) do\
-if (n[name] or 0) >= q then line = line .. (\"  [Buy %d](pay:%s/%d/buy %s %d)\"):format(q, s.name, it.price * q, name, q) end\
+if (n[name] or 0) >= q then line = line .. (\" [!Buy %d](pay:%s/%d/buy %s %d)\"):format(q, s.name, it.price * q, name, q) end\
 end\
 out[#out + 1] = line\
 end\
 out[#out + 1] = \"\"\
-out[#out + 1] = \"After paying, see [your orders](/orders) for the pickup code.\"\
+out[#out + 1] = \"> After paying, see [your orders](/orders) for the pickup code.\"\
 end\
 return table.concat(out, \"\\n\")\
 end)\
@@ -1143,7 +1206,7 @@ local f = fs.open(DB, \"r\")\
 local db = f and textutils.unserialize(f.readAll()) or { topics = {} }\
 if f then f.close() end\
 local function save() local out = fs.open(DB, \"w\") out.write(textutils.serialize(db)) out.close() end\
-local function clean(s) return (tostring(s or \"\"):gsub(\"[%c%[%]%(%)]\", \"\"):sub(1, 200)) end\
+local function clean(s) return (tostring(s or \"\"):gsub(\"[%c%[%]%(%)~|]\", \"\"):sub(1, 200)) end\
 if clean(query.new) ~= \"\" and #db.topics < MAXPOSTS then\
 db.topics[#db.topics + 1] = { title = clean(query.new), by = src, posts = {} }\
 query.t = tostring(#db.topics)\
@@ -1159,16 +1222,19 @@ topic.posts[#topic.posts + 1] = { by = src, text = say }\
 save()\
 end\
 out[#out + 1] = \"# \" .. topic.title\
-out[#out + 1] = \"started by \" .. topic.by\
-for _, p in ipairs(topic.posts) do out[#out + 1] = p.by .. \": \" .. p.text end\
-out[#out + 1] = \"\"\
-out[#out + 1] = (\"[?Reply](/forum.lua?t=%d&say=)  [All topics](/forum.lua)\"):format(id)\
+out[#out + 1] = \"~started by \" .. topic.by .. \"~\"\
+out[#out + 1] = \"---\"\
+for _, p in ipairs(topic.posts) do out[#out + 1] = \"~\" .. p.by .. \":~ \" .. p.text end\
+out[#out + 1] = \"---\"\
+out[#out + 1] = (\"[!?Reply](/forum.lua?t=%d&say=)  [All topics](/forum.lua)\"):format(id)\
 else\
 out[#out + 1] = \"# Forum\"\
-for i, t in ipairs(db.topics) do out[#out + 1] = (\"[%s](/forum.lua?t=%d) by %s, %d posts\"):format(t.title, i, t.by, #t.posts) end\
-if #db.topics == 0 then out[#out + 1] = \"No topics yet.\" end\
+out[#out + 1] = \"[!?New topic](/forum.lua?new=)\"\
 out[#out + 1] = \"\"\
-out[#out + 1] = \"[?New topic](/forum.lua?new=)\"\
+out[#out + 1] = \"| Topic | By | Posts |\"\
+out[#out + 1] = \"|---|---|---|\"\
+for i, t in ipairs(db.topics) do out[#out + 1] = (\"| [%s](/forum.lua?t=%d) | %s | %d |\"):format(t.title, i, t.by, #t.posts) end\
+if #db.topics == 0 then out[#out + 1] = \"~No topics yet.~\" end\
 end\
 return table.concat(out, \"\\n\")\
 ",
@@ -1520,7 +1586,7 @@ local host, path = page.split(address)\
 if not host then return nil end\
 return path == \"/\" and host or host .. path, host, path\
 end\
-local function clean(t) return (tostring(t):gsub(\"[%[%]%(%)\\n]\", \" \"):gsub(\"%s+\", \" \"):match(\"^ ?(.-) ?$\")) end\
+local function clean(t) return (tostring(t):gsub(\"[%[%]%(%)\\n~|]\", \" \"):gsub(\"%s+\", \" \"):match(\"^ ?(.-) ?$\")) end\
 local function hostOf(a)\
 return a:sub(1, #SITES + 1) == SITES .. \"/\" and a:match(\"^[^/]+/[^/]+\") or a:match(\"^[^/]+\")\
 end\
@@ -1548,11 +1614,11 @@ end\
 local function index(a, host, body)\
 local title = body:match(\"^#+%s*([^\\n]+)\") or body:match(\"\\n#+%s*([^\\n]+)\") or a\
 for label, target in body:gmatch(\"%[([^%]]*)%]%(([^%)]*)%)\") do\
-if label:sub(1, 1) ~= \"?\" and not target:find(\"?\", 1, true) and not target:match(\"^pay:\") then\
+if not label:match(\"^!?%?\") and not target:find(\"?\", 1, true) and not target:match(\"^pay:\") then\
 want(page.resolve(host, target))\
 end\
 end\
-local text = body:gsub(\"%[%??([^%]]*)%]%([^%)]*%)\", \"%1\"):gsub(\"\\n#+%s*\", \"\\n\"):gsub(\"^#+%s*\", \"\")\
+local text = (\"\\n\" .. body):gsub(\"%[!?%??([^%]]*)%]%([^%)]*%)\", \"%1\"):gsub(\"\\n[#>%*%-]+%s*\", \"\\n\"):sub(2)\
 local seen, words = {}, {}\
 for w in text:lower():gmatch(\"%w+\") do\
 if #w >= 2 and #w <= 20 then\
@@ -1614,7 +1680,7 @@ local sites = {}\
 for a in pairs(pages) do sites[hostOf(a)] = true end\
 local n = 0 for _ in pairs(sites) do n = n + 1 end\
 local np = 0 for _ in pairs(pages) do np = np + 1 end\
-return (\"# PogSearch\\n[?Search](/find?q=)\\n\\n%d pages from %d sites.%s\\n\\n[?Add your site](/add?site=)\\n\")\
+return (\"# PogSearch\\n> Find pages on every pognet site.\\n\\n[!?Search](/find?q=)\\n\\n---\\n~%d pages from %d sites.%s~\\n[?Add your site](/add?site=)\\n\")\
 :format(np, n, np == 0 and \" Nothing yet: add a site!\" or \"\")\
 end\
 local function serve(src, path, q)\
@@ -1623,12 +1689,12 @@ if path == \"/\" then return 200, home()\
 elseif path == \"/find\" then\
 local hits, terms = find(q.q or \"\")\
 if #terms == 0 then return 200, home() end\
-local out = { \"# PogSearch\", \"[?Search again](/find?q=)\", \"\", (\"%d results for %s\"):format(#hits, clean(q.q)), \"\" }\
+local out = { \"# PogSearch\", (\"[!?Search again](/find?q=)  ~%d results for %s~\"):format(#hits, clean(q.q)), \"---\" }\
 for i = 1, math.min(10, #hits) do\
 local h = hits[i]\
 out[#out + 1] = (\"[%s](%s)\"):format(h.p.title ~= \"\" and h.p.title or h.a, h.a)\
 out[#out + 1] = h.p.snip\
-out[#out + 1] = h.a\
+out[#out + 1] = \"~\" .. h.a .. \"~\"\
 out[#out + 1] = \"\"\
 end\
 if #hits == 0 then out[#out + 1] = \"Nothing found. [?Add a site](/add?site=)\" end\
@@ -1637,8 +1703,8 @@ elseif path == \"/add\" then\
 local _, host = canon(q.site or \"\")\
 if owner and host then banned[host] = nil end\
 local ok, why = want(q.site or \"\", true)\
-return 200, ok and (\"# Thanks\\n%s will be in PogSearch in a minute or two.\\n[Back](/)\"):format(clean(q.site))\
-or (\"# Can't add that\\n%s: %s\\n[Back](/)\"):format(clean(q.site or \"\"), why)\
+return 200, ok and (\"# Thanks\\n> %s will be in PogSearch in a minute or two.\\n\\n[!Back](/)\"):format(clean(q.site))\
+or (\"# Can't add that\\n> %s: %s\\n\\n[!Back](/)\"):format(clean(q.site or \"\"), why)\
 elseif path == \"/forget\" and owner then\
 local _, host = canon(q.site or \"\")\
 if not host then return 200, \"# Not a pognet address\\n[Back](/)\" end\
@@ -1695,7 +1761,7 @@ local function official(name) return name == \"pognet\" or name:sub(1, 7) == \"p
 local function okPath(p) return type(p) == \"string\" and #p <= 64 and p:match(\"^[%w_%-][%w_%-%./]*$\") ~= nil and not p:find(\"..\", 1, true) end\
 local function apps(f) return db.update(DB, function(t) t.apps = t.apps or {} return f(t.apps) end) end\
 local function get(name) return (db.load(DB).apps or {})[tostring(name)] or error(\"no app called \" .. tostring(name), 0) end\
-local function clean(t) return (tostring(t):gsub(\"[%[%]%(%)\\n]\", \" \")) end\
+local function clean(t) return (tostring(t):gsub(\"[%[%]%(%)\\n~|]\", \" \")) end\
 local function store(acct, req, gh)\
 local name = req.pkg\
 if not net.label(name) then error(\"app names are one word: lowercase letters, digits or -\", 0) end\
@@ -1817,11 +1883,13 @@ if path == \"/\" then\
 local names = {}\
 for k in pairs(db.load(DB).apps or {}) do names[#names + 1] = k end\
 table.sort(names)\
-local out = { \"# PogApps\", \"Install from any computer: pogget install <app>. Publish yours: pogget publish.\", \"\" }\
+local out = { \"# PogApps\", \"> Install from any computer: pogget install <app>\", \"> Publish yours: pogget publish\", \"\",\
+\"| App | Version | By | About |\", \"|---|---|---|---|\" }\
 for _, n in ipairs(names) do\
 local x = get(n)\
-out[#out + 1] = (\"[%s](/app?n=%s) v%d by %s: %s\"):format(n, n, x.version, x.owner, x.desc)\
+out[#out + 1] = (\"| [%s](/app?n=%s) | v%d | %s | %s |\"):format(n, n, x.version, x.owner, x.desc)\
 end\
+if #names == 0 then out[#out + 1] = \"~No apps yet.~\" end\
 return 200, table.concat(out, \"\\n\")\
 elseif path == \"/app\" and q.n then\
 local ok, x = pcall(get, q.n)\
@@ -1829,8 +1897,8 @@ if not ok then return 404, \"No app called \" .. clean(q.n) end\
 local files = {}\
 for p in pairs(x.files) do files[#files + 1] = p end\
 table.sort(files)\
-return 200, (\"# %s\\n%s\\n\\nv%d by %s, %d downloads, %.1f KB\\nInstall: pogget install %s\\nFiles: %s\\n[All apps](/)\")\
-:format(q.n, x.desc, x.version, x.owner, x.downloads, x.size / 1024, q.n, table.concat(files, \", \"))\
+return 200, (\"# %s\\n%s\\n\\n| Version | v%d by %s |\\n| Downloads | %d |\\n| Size | %.1f KB |\\n| Files | %s |\\n\\n> Install: pogget install %s\\n\\n[!All apps](/)\")\
+:format(q.n, x.desc, x.version, x.owner, x.downloads, x.size / 1024, table.concat(files, \", \"), q.n)\
 end\
 return 404, \"No such page.\"\
 end\
@@ -1883,11 +1951,12 @@ local function okPath(p) return type(p) == \"string\" and #p <= 48 and p:match(\
 local function used(t) local n = 0 for _, v in pairs(t) do n = n + #v end return n end\
 local function serve(path)\
 if path == \"/\" then\
-local out = { \"# Hosted sites\", \"Host yours here: pogsite push (uploads /srv/www).\", \"\" }\
+local out = { \"# Hosted sites\", \"> Host yours here: pogsite push (uploads /srv/www).\", \"\" }\
 for _, f in ipairs(fs.exists(\"/pog/sites\") and fs.list(\"/pog/sites\") or {}) do\
 local acct = f:match(\"^(.+)%.db$\")\
-if acct then out[#out + 1] = (\"[%s](/%s)\"):format(acct, acct) end\
+if acct then out[#out + 1] = (\"* [%s](/%s)\"):format(acct, acct) end\
 end\
+if #out == 3 then out[4] = \"~No sites yet.~\" end\
 return 200, table.concat(out, \"\\n\")\
 end\
 local acct, rest = path:match(\"^/([^/]+)/?(.*)$\")\
@@ -1932,7 +2001,7 @@ local s = assert(require(\"pog.client\").connect({ host = \"market\" }))\
 local BANK, MAIL, DC = net.service(\"bank\"), net.service(\"mail\"), net.account(s.name)\
 print(\"market up as \" .. s.name)\
 local function market(f) return db.update(DB, function(t) t.items, t.n = t.items or {}, t.n or 0 return f(t) end) end\
-local function clean(x, n) return (tostring(x or \"\"):gsub(\"[%[%]%(%)|\\n]\", \" \"):match(\"^%s*(.-)%s*$\"):sub(1, n or 60)) end\
+local function clean(x, n) return (tostring(x or \"\"):gsub(\"[%[%]%(%)|~\\n]\", \" \"):match(\"^%s*(.-)%s*$\"):sub(1, n or 60)) end\
 local function whole(n) n = tonumber(n) return n and n >= 1 and n <= 1e9 and n == math.floor(n) and n or nil end\
 local mails = 0\
 local function mail(to, subject, body)\
@@ -1956,10 +2025,11 @@ elseif it.closed and now >= it.closed + KEEP * DAY then t.items[id] = nil end\
 end\
 end\
 local function price(it) return it.kind == \"auction\" and (it.bid or it.start) or it.price end\
-local function line(id, it)\
-return (\"[%s](/item?id=%d) %s %d pog, %s\"):format(it.title, id, it.kind == \"auction\" and (it.bid and \"bid\" or \"from\") or \"for\",\
-price(it), it.seller)\
+local function line(id, it, extra)\
+return (\"| [%s](/item?id=%d) | %s %d pog | %s |%s\"):format(it.title, id, it.kind == \"auction\" and (it.bid and \"bid\" or \"from\") or \"for\",\
+price(it), it.seller, extra or \"\")\
 end\
+local HEAD = \"| Item | Price | Seller |\\n|---|---|---|\"\
 local function list(src, kind, l)\
 local acct = net.account(src)\
 local f = {}\
@@ -1968,20 +2038,20 @@ local title, p = clean(f[1], 40), whole(f[2])\
 local hours = kind == \"auction\" and whole(f[3])\
 local text = clean(table.concat(f, \" \", kind == \"auction\" and 4 or 3), 300)\
 if title == \"\" or not p or kind == \"auction\" and not (hours and hours <= 168) then\
-return (\"# Can't list that\\nType: title | %s\\n[Back](/)\"):format(kind == \"auction\" and \"start price | hours (up to 168) | details\" or \"price | details\")\
+return (\"# Can't list that\\n> Type: title | %s\\n\\n[!Back](/)\"):format(kind == \"auction\" and \"start price | hours (up to 168) | details\" or \"price | details\")\
 end\
 return market(function(t)\
 settle(t)\
 local n = 0\
 for _, it in pairs(t.items) do if it.seller == acct and it.state == \"open\" then n = n + 1 end end\
-if n >= OPEN then return \"# Too many listings\\nYou have \" .. OPEN .. \" open. Close one first.\\n[Your listings](/mine)\" end\
+if n >= OPEN then return \"# Too many listings\\n> You have \" .. OPEN .. \" open. Close one first.\\n\\n[!Your listings](/mine)\" end\
 t.n = t.n + 1\
 local now = os.epoch(\"utc\")\
 t.items[t.n] = { kind = kind, seller = acct, title = title, text = text, at = now, state = \"open\",\
 price = kind == \"sell\" and p or nil, start = kind == \"auction\" and p or nil,\
 ends = now + (kind == \"auction\" and hours * 3600 * 1000 or KEEP * DAY) }\
 print((\"listed #%d %s by %s\"):format(t.n, title, acct))\
-return (\"# Listed\\n%s\\n[See it](/item?id=%d)\"):format(title, t.n)\
+return (\"# Listed\\n> %s\\n\\n[!See it](/item?id=%d)\"):format(title, t.n)\
 end)\
 end\
 local function item(src, id)\
@@ -1989,22 +2059,27 @@ local acct = net.account(src)\
 return market(function(t)\
 settle(t)\
 local it = t.items[id]\
-if not it then return \"# No such listing\\n[Back](/)\" end\
-local out = { \"# \" .. it.title, it.text, \"\",\
-(\"%s by %s. %s\"):format(it.kind == \"auction\" and \"Auction\" or \"For sale\", it.seller, it.state) }\
+if not it then return \"# No such listing\\n[!Back](/)\" end\
+local out = { \"# \" .. it.title, it.text ~= \"\" and \"> \" .. it.text or nil }\
+out[#out + 1] = \"\"\
+out[#out + 1] = (\"| %s | by %s |\"):format(it.kind == \"auction\" and \"Auction\" or \"For sale\", it.seller)\
+out[#out + 1] = \"| State | \" .. it.state .. \" |\"\
 if it.kind == \"auction\" then\
-out[#out + 1] = it.bid and (\"Top bid %d by %s\"):format(it.bid, it.bidder) or (\"Starts at %d, no bids yet\"):format(it.start)\
-if it.state == \"open\" then out[#out + 1] = (\"Ends in %.1f hours\"):format((it.ends - os.epoch(\"utc\")) / 3600000) end\
-end\
+out[#out + 1] = it.bid and (\"| Top bid | %d by %s |\"):format(it.bid, it.bidder) or (\"| Starts at | %d, no bids yet |\"):format(it.start)\
+if it.state == \"open\" then out[#out + 1] = (\"| Ends in | %.1f hours |\"):format((it.ends - os.epoch(\"utc\")) / 3600000) end\
+else out[#out + 1] = (\"| Price | %d pog |\"):format(it.price) end\
+out[#out + 1] = \"\"\
+local act = {}\
 if it.state == \"open\" and it.kind == \"sell\" and acct ~= it.seller then\
-out[#out + 1] = (\"[Buy for %d pog](pay:%s/%d/item %d)\"):format(it.price, s.name, it.price, id)\
+act[#act + 1] = (\"[!Buy for %d pog](pay:%s/%d/item %d)\"):format(it.price, s.name, it.price, id)\
 elseif it.state == \"open\" and acct ~= it.seller then\
-out[#out + 1] = (\"[?Bid more than %d](/bid?id=%d&amount=)\"):format(it.bid or it.start - 1, id)\
+act[#act + 1] = (\"[!?Bid more than %d](/bid?id=%d&amount=)\"):format(it.bid or it.start - 1, id)\
 elseif it.state == \"won\" and acct == it.bidder then\
-out[#out + 1] = (\"[Pay %d pog](pay:%s/%d/item %d)\"):format(it.bid, s.name, it.bid, id)\
+act[#act + 1] = (\"[!Pay %d pog](pay:%s/%d/item %d)\"):format(it.bid, s.name, it.bid, id)\
 end\
-if (it.state == \"open\" or it.state == \"won\") and (acct == it.seller or acct == DC) then out[#out + 1] = (\"[Close it](/close?id=%d)\"):format(id) end\
-out[#out + 1] = \"[All listings](/)\"\
+if (it.state == \"open\" or it.state == \"won\") and (acct == it.seller or acct == DC) then act[#act + 1] = (\"[!Close it](/close?id=%d)\"):format(id) end\
+act[#act + 1] = \"[All listings](/)\"\
+out[#out + 1] = table.concat(act, \" \")\
 return table.concat(out, \"\\n\")\
 end)\
 end\
@@ -2013,39 +2088,40 @@ local acct = net.account(src)\
 return market(function(t)\
 settle(t)\
 local it = t.items[id]\
-if not (it and it.kind == \"auction\" and it.state == \"open\") then return \"# That auction isn't open\\n[Back](/)\" end\
-if acct == it.seller then return \"# You can't bid on your own auction\" end\
+if not (it and it.kind == \"auction\" and it.state == \"open\") then return \"# That auction isn't open\\n[!Back](/)\" end\
+if acct == it.seller then return \"# You can't bid on your own auction\\n[!Back](/)\" end\
 local min = it.bid and it.bid + 1 or it.start\
-if not whole(amount) or amount < min then return (\"# Bid at least %d\\n[Back](/item?id=%d)\"):format(min, id) end\
+if not whole(amount) or amount < min then return (\"# Bid at least %d\\n[!Back](/item?id=%d)\"):format(min, id) end\
 if it.bidder and it.bidder ~= acct then mail(it.bidder, \"Outbid: \" .. it.title, (\"%s bid %d on %s/item?id=%d\"):format(acct, amount, s.name, id)) end\
 it.bid, it.bidder = amount, acct\
-return (\"# You're the top bidder\\n%d pog on %s. You pay only if you win.\\n[Back](/item?id=%d)\"):format(amount, it.title, id)\
+return (\"# You're the top bidder\\n> %d pog on %s. You pay only if you win.\\n\\n[!Back](/item?id=%d)\"):format(amount, it.title, id)\
 end)\
 end\
 local function mine(src)\
 local acct = net.account(src)\
 return market(function(t)\
 settle(t)\
-local out = { \"# Your market\" }\
+local out = { \"# Your market\", \"| Item | Price | Seller | You | State |\", \"|---|---|---|---|---|\" }\
 for id, it in pairs(t.items) do\
-if it.seller == acct then out[#out + 1] = \"selling: \" .. line(id, it) .. \", \" .. it.state\
-elseif it.bidder == acct then out[#out + 1] = \"bid: \" .. line(id, it) .. \", \" .. it.state\
-elseif it.buyer == acct then out[#out + 1] = \"bought: \" .. line(id, it) end\
+local you = it.seller == acct and \"selling\" or it.bidder == acct and \"bid\" or it.buyer == acct and \"bought\"\
+if you then out[#out + 1] = line(id, it, (\" %s | %s |\"):format(you, it.state)) end\
 end\
-out[#out + 1] = \"[All listings](/)\"\
+if #out == 3 then out[4] = \"~Nothing yet.~\" end\
+out[#out + 1] = \"\"\
+out[#out + 1] = \"[!All listings](/)\"\
 return table.concat(out, \"\\n\")\
 end)\
 end\
 local function home()\
 return market(function(t)\
 settle(t)\
-local out = { \"# PogMarket\", \"[?Sell: title | price | details](/sell?l=)\",\
-\"[?Auction: title | start price | hours | details](/auction?l=)\", \"[Your listings and bids](/mine)\", \"\" }\
+local out = { \"# PogMarket\", \"[!?Sell](/sell?l=) ~title | price | details~\",\
+\"[!?Auction](/auction?l=) ~title | start price | hours | details~\", \"[Your listings and bids](/mine)\", \"\", HEAD }\
 local ids = {}\
 for id, it in pairs(t.items) do if it.state == \"open\" then ids[#ids + 1] = id end end\
 table.sort(ids, function(a, b) return a > b end)\
 for _, id in ipairs(ids) do out[#out + 1] = line(id, t.items[id]) end\
-if #ids == 0 then out[#out + 1] = \"Nothing for sale yet.\" end\
+if #ids == 0 then out[#out + 1] = \"~Nothing for sale yet.~\" end\
 return table.concat(out, \"\\n\")\
 end)\
 end\
@@ -2114,7 +2190,7 @@ local rooms = db.load(DB)\
 local members, last = {}, {}\
 local dirty, saveAt = false, 0\
 print(\"chat up as \" .. s.name)\
-local function clean(t) return (tostring(t or \"\"):gsub(\"[%[%]%(%)\\n\\r]\", \" \"):match(\"^%s*(.-)%s*$\"):sub(1, LEN)) end\
+local function clean(t) return (tostring(t or \"\"):gsub(\"[%[%]%(%)\\n\\r~|]\", \" \"):match(\"^%s*(.-)%s*$\"):sub(1, LEN)) end\
 local function count(t) local n = 0 for _ in pairs(t) do n = n + 1 end return n end\
 local function say(src, room, text)\
 text = clean(text)\
@@ -2135,24 +2211,25 @@ end\
 local function web(src, path, q)\
 local room = q.room and q.room:lower()\
 if path == \"/\" then\
-local out = { \"# PogChat\", \"Chat from any computer: pogchat [room]. Or here:\", \"[?Open a room](/r?room=)\", \"\" }\
+local out = { \"# PogChat\", \"> Chat from any computer: pogchat [room]. Or here:\", \"\", \"[!?Open a room](/r?room=)\", \"\",\
+\"| Room | Here | Messages |\", \"|---|---|---|\" }\
 local names = {}\
 for r in pairs(rooms) do names[#names + 1] = r end\
 table.sort(names)\
-for _, r in ipairs(names) do out[#out + 1] = (\"[%s](/r?room=%s) %d here, %d messages\"):format(r, r, count(members[r] or {}), #rooms[r]) end\
-if #names == 0 then out[#out + 1] = \"No rooms yet: [lobby](/r?room=lobby)\" end\
+for _, r in ipairs(names) do out[#out + 1] = (\"| [%s](/r?room=%s) | %d | %d |\"):format(r, r, count(members[r] or {}), #rooms[r]) end\
+if #names == 0 then out[#out + 1] = \"~No rooms yet:~ [lobby](/r?room=lobby)\" end\
 return table.concat(out, \"\\n\")\
 end\
 if not (room and net.label(room)) then return \"# Room names are one word: letters, digits or -\\n[Back](/)\" end\
 local note = \"\"\
 if path == \"/say\" then note = say(src, room, q.m) or \"\" end\
 if path ~= \"/r\" and path ~= \"/say\" then return nil end\
-local out = { \"# \" .. room, note }\
+local out = { \"# \" .. room, note ~= \"\" and \"> \" .. note or nil }\
 local log = rooms[room] or {}\
-for i = math.max(1, #log - 14), #log do out[#out + 1] = log[i].from .. \": \" .. log[i].text end\
-if #log == 0 then out[#out + 1] = \"Nobody has said anything yet.\" end\
-out[#out + 1] = \"\"\
-out[#out + 1] = (\"[?Say](/say?room=%s&m=)  [Refresh](/r?room=%s)  [Rooms](/)\"):format(room, room)\
+for i = math.max(1, #log - 14), #log do out[#out + 1] = \"~\" .. log[i].from .. \":~ \" .. log[i].text end\
+if #log == 0 then out[#out + 1] = \"~Nobody has said anything yet.~\" end\
+out[#out + 1] = \"---\"\
+out[#out + 1] = (\"[!?Say](/say?room=%s&m=) [!Refresh](/r?room=%s)  [All rooms](/)\"):format(room, room)\
 return table.concat(out, \"\\n\")\
 end\
 while true do\
@@ -2678,10 +2755,20 @@ if role == "disk" then
 local d = peripheral.find("drive")
 local mount = d and d.getMountPath()
 if not mount then return print("put a floppy disk in an attached disk drive") end
-fs.delete(fs.combine(mount, "pognet-setup.lua"))
-fs.copy(shell.getRunningProgram(), fs.combine(mount, "pognet-setup.lua"))
+local to = fs.combine(mount, "pognet-setup.lua")
+fs.delete(to)
 d.setDiskLabel("pognet installer")
-return print("copied. On any computer: " .. mount .. "/pognet-setup")
+if pcall(fs.copy, shell.getRunningProgram(), to) then return print("copied. On any computer: " .. mount .. "/pognet-setup") end
+fs.delete(to)
+local repo = settings.get("pog.apps.github", "ANRKJosh/cc-PogOS")
+local f = fs.open(to, "w")
+f.write(("-- pognet installer: downloads the latest pognet-setup, then runs it\nfor _, u in ipairs({ %q, %q }) do\n"
+.. "  local h = http and http.get(u)\n  if h then\n    local d = h.readAll() h.close()\n"
+.. "    local f = fs.open(\"/pognet-setup.lua\", \"w\") f.write(d) f.close()\n    return shell.run(\"/pognet-setup\", ...)\n  end\nend\n"
+.. "print(\"can't download pognet-setup: this needs CC's http API\")\n"):format(
+"https://raw.githubusercontent.com/" .. repo .. "/main/pognet-setup.lua", "https://cdn.jsdelivr.net/gh/" .. repo .. "@main/pognet-setup.lua"))
+f.close()
+return print("The installer is too big for a floppy, so this one downloads it from GitHub. On any computer: " .. mount .. "/pognet-setup")
 end
 if role == "publish" then
 for _, p in ipairs(roles.dc) do

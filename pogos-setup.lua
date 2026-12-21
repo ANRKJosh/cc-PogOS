@@ -368,6 +368,7 @@ end\
 return net\
 ",
 ["pogos/apps/about.lua"] = "-- About PogOS.\
+package.path = \"/?.lua;\" .. package.path\
 local ui = pogos.ui\
 local root = term.current()\
 while true do\
@@ -378,7 +379,7 @@ while true do\
   ui.text(root, lw + 3, 2, pogos.edition == \"server\" and \"Server\" or pogos.mobile and \"Mobile\" or \"Home Edition\", colors.orange, colors.blue)\
   local free = math.floor(fs.getFreeSpace(\"/\") / 1024)\
   local lines = {\
-    \"PogOS \" .. pogos.version .. \" for pognet\",\
+    \"PogOS \" .. pogos.version .. \" for pognet, build \" .. tostring(require(\"pogos.update\").installed().build),\
     \"Computer #\" .. os.getComputerID() .. (os.getComputerLabel() and \" (\" .. os.getComputerLabel() .. \")\" or \"\"),\
     \"Logged on as \" .. pogos.user,\
     \"Network: \" .. (pogos.net.name() or pogos.net.status),\
@@ -829,6 +830,13 @@ actions[#actions + 1] = { \"Sounds\", function()\
   settings.set(\"pogos.sounds\", not settings.get(\"pogos.sounds\", true)) settings.save()\
   msg = \"Sounds: \" .. onOff(\"pogos.sounds\", true) .. (peripheral.find(\"speaker\") and \"\" or \" (attach a speaker)\")\
 end, function() return onOff(\"pogos.sounds\", true) end }\
+actions[#actions + 1] = { \"AutoPlay\", function()\
+  settings.set(\"pogos.autoplay\", not settings.get(\"pogos.autoplay\", true)) settings.save()\
+  msg = \"AutoPlay: \" .. onOff(\"pogos.autoplay\", true) .. \" (ask what to do with a new music disc)\"\
+end, function() return onOff(\"pogos.autoplay\", true) end }\
+actions[#actions + 1] = { \"Chat room alerts\", function()\
+  msg = \"Room alerts: \" .. cycle(\"pogos.roomAlerts\", { \"mentions\", \"all\", \"off\" }, \"mentions\")\
+end, function() return settings.get(\"pogos.roomAlerts\", \"mentions\") end }\
 local function monitors() -- \"computer\" plus each advanced (clickable) monitor\
   local out = { \"computer\" }\
   for _, n in ipairs(peripheral.getNames()) do\
@@ -860,7 +868,7 @@ for _, a in ipairs(actions) do byName[a[1]] = a end\
 local CATS = {\
   { \"Appearance and Themes\", { \"Wallpaper\", \"Wallpaper picture\", \"Screen saver\", \"Screen saver wait\", \"Password on resume\" } },\
   { \"User Accounts\", { \"Change my password\", \"Change my picture\", \"Add a user\", \"Remove a user\" } },\
-  { \"Display and Sound\", { \"Display\", \"Monitor text size\", \"Sounds\" } },\
+  { \"Display and Sound\", { \"Display\", \"Monitor text size\", \"Sounds\", \"AutoPlay\", \"Chat room alerts\" } },\
   { \"System\", { \"Edition\", \"Computer name\", \"PogOS Update\" } },\
 }\
 \
@@ -912,7 +920,11 @@ You are ]] .. (pogos.net.name() or \"offline (open Network Connections)\") .. [[
 Host a site: switch to the Server edition (Control Panel), then put pages in /srv/www and press Start in Server Manager.\
 \
 # Page markup\
-Lines starting with # are headings. Square brackets then round brackets make a link: [this one](about:home) goes home, and a link to /about stays on the same site. A label starting with ? asks for text first; a pay: link offers a payment.]]\
+## Lines\
+* # and ## start headings, --- draws a line, * or - starts a list item, > shades a box.\
+* | a | b | rows make a table; a |---| line under the first row makes it the header.\
+## Links\
+Square brackets then round brackets make a link: [this one](about:home) goes home, and a link to /about stays on the same site. A label starting with ? asks for text first, ! makes a button: [!Home](about:home). A pay: link offers a payment. ~Tildes~ make text dim.]]\
 \
 local addr, back, fwd = nil, {}, {}\
 local lines, links, scroll, status, text = {}, {}, 0, \"Done\", \"\"\
@@ -1057,6 +1069,10 @@ local function drawDrop(w, h)\
   end\
 end\
 \
+-- page.layout line kinds, as blit colours (same theme as pogweb)\
+local BG = { h1 = \"b\", quote = \"8\", head = \"7\" }\
+local FG = { h1 = \"0\", h2 = \"b\", rule = \"8\", head = \"0\" }\
+\
 local function draw()\
   local w, h = root.getSize()\
   local b = bars()\
@@ -1065,11 +1081,13 @@ local function draw()\
   for row = 1, h - 3 do\
     local line = lines[scroll + row]\
     local text, fg, bg = {}, {}, {}\
-    local lb = line and line.heading and \"3\" or \"0\"\
+    local kind = line and (line.kind or line.heading and \"h2\")\
+    local lb = BG[kind] or line and line.alt and \"8\" or \"0\"\
     for _, cell in ipairs(line and line.cells or {}) do\
+      local l = cell[2] and links[cell[2]]\
       text[#text + 1] = cell[1]\
-      fg[#fg + 1] = cell[2] and \"b\" or \"f\"\
-      bg[#bg + 1] = lb\
+      fg[#fg + 1] = l and l.button and \"0\" or l and \"b\" or cell[3] == \"dim\" and \"7\" or FG[kind] or \"f\"\
+      bg[#bg + 1] = l and l.button and \"d\" or lb\
     end\
     local pad = w - #text\
     root.setCursorPos(1, row + 2)\
@@ -5454,9 +5472,12 @@ end\
 return { run = run, apps = apps, userApps = userApps }\
 ",
 ["pog/page.lua"] = "-- pognet pages: addresses and layout.\
--- Page markup: lines starting with # are headings; [label](address) is a link.\
+-- Page markup, by line: # Heading   ## Subheading   --- (a divider)   * item (or - item)   > shaded box\
+--   | a | table | row |  (a |---|---| line under the first row makes it the header)\
+-- Inside a line: [label](address) a link, [!label](address) a button, ~text~ dim text.\
 -- A link address is either full (\"www.robf.pognet/about\") or a path on the same host (\"/about\").\
--- [?label](/find.lua?q=) is an input link: the browser asks for text and appends it, encoded, to the address.\
+-- [?label](/find.lua?q=) is an input link: the browser asks for text and appends it, encoded, to the address\
+-- ([!?label] the same as a button).\
 -- [label](pay:shop.robf.pognet/5/memo) is a payment link: the browser offers to pay 5 to that name.\
 -- A one-word host (\"search\") is an alias the registry maps to a full address: see page.alias.\
 local net = require(\"pog.net\")\
@@ -5471,28 +5492,36 @@ end\
 \
 function page.resolve(host, target) return target:sub(1, 1) == \"/\" and host .. target or target end\
 \
--- Wrap text to width w. Returns lines ({ heading, cells = { { char, linkId } } }) and\
--- links ({ [linkId] = { target, line = first line it appears on } }).\
+-- Wrap text to width w. Returns lines and links:\
+--   lines: { kind, heading, alt, cells = { { char, linkId, \"dim\" or nil } } }. kind is h1 h2 rule item quote head row,\
+--     or nil for plain text; heading is true for h1 and h2; alt marks every other table row.\
+--   links: { [linkId] = { target, line = first line it shows on, input, button } }\
 function page.layout(text, w)\
   local lines, links = {}, {}\
-  for raw in (text:gsub(\"\\r\", \"\") .. \"\\n\"):gmatch(\"(.-)\\n\") do\
-    local heading = raw:match(\"^#+%s*(.*)$\")\
-    local src, cells, pos = heading or raw, {}, 1\
+  local function add(cells, s, id, dim)\
+    for c in s:gmatch(\".\") do cells[#cells + 1] = { c, id, dim } end\
+  end\
+  local function inline(src) -- links and ~dim~ -> cells\
+    local cells, pos = {}, 1\
     while true do\
       local a, b, label, target = src:find(\"%[([^%]]*)%]%(([^%)]*)%)\", pos)\
-      for c in src:sub(pos, (a or #src + 1) - 1):gmatch(\".\") do cells[#cells + 1] = { c } end\
-      if not a then break end\
-      local input = label:match(\"^%?(.*)$\")\
-      links[#links + 1] = { target = target, input = input ~= nil or nil }\
-      label = input or label\
-      for c in label:gmatch(\".\") do cells[#cells + 1] = { c, #links } end\
+      local plain, p = src:sub(pos, (a or #src + 1) - 1), 1\
+      for x, dim, y in plain:gmatch(\"()~([^~]+)~()\") do add(cells, plain:sub(p, x - 1)) add(cells, dim, nil, \"dim\") p = y end\
+      add(cells, plain:sub(p))\
+      if not a then return cells end\
+      local bang, ask, rest = label:match(\"^(!?)(%??)(.*)$\")\
+      links[#links + 1] = { target = target, input = ask == \"?\" or nil, button = bang == \"!\" or nil }\
+      add(cells, bang == \"!\" and \" \" .. rest .. \" \" or rest, #links)\
       pos = b + 1\
     end\
+  end\
+  local function emit(kind, cells, indent, alt) -- wrapped lines go on indented by indent\
     local i = 1\
     repeat\
-      local j = math.min(#cells, i + w - 1)\
+      local j = math.min(#cells, i + w - 1 - (i > 1 and indent or 0))\
       if j < #cells then for k = j, i + 1, -1 do if cells[k][1] == \" \" then j = k break end end end -- break at a space\
-      local line = { heading = heading ~= nil, cells = {} }\
+      local line = { kind = kind, heading = kind == \"h1\" or kind == \"h2\", alt = alt, cells = {} }\
+      for _ = 1, i > 1 and indent or 0 do line.cells[#line.cells + 1] = { \" \" } end\
       for k = i, j do\
         line.cells[#line.cells + 1] = cells[k]\
         local id = cells[k][2]\
@@ -5502,6 +5531,60 @@ function page.layout(text, w)\
       i = j + 1\
     until i > #cells\
   end\
+  local rows = {} -- the table being read: rows of cells, laid out when it ends\
+  local function flush()\
+    if #rows == 0 then return end\
+    local widths, total = {}, -1\
+    for _, r in ipairs(rows) do for c, cells in ipairs(r) do widths[c] = math.max(widths[c] or 0, #cells) end end\
+    for _, n in ipairs(widths) do total = total + n + 1 end\
+    while total > w do -- too wide: narrow the widest column (cut cells end early)\
+      local big = 1\
+      for c, n in ipairs(widths) do if n > widths[big] then big = c end end\
+      if widths[big] <= 3 then break end\
+      widths[big], total = widths[big] - 1, total - 1\
+    end\
+    local body = 0\
+    for _, r in ipairs(rows) do\
+      local cells = {}\
+      for c, width in ipairs(widths) do\
+        for k = 1, width do cells[#cells + 1] = (r[c] or {})[k] or { \" \" } end\
+        if c < #widths then cells[#cells + 1] = { \" \" } end\
+      end\
+      while #cells > w do table.remove(cells) end\
+      body = r.head and body or body + 1\
+      emit(r.head and \"head\" or \"row\", cells, 0, not r.head and body % 2 == 0 or nil)\
+    end\
+    rows = {}\
+  end\
+  for raw in (text:gsub(\"\\r\", \"\") .. \"\\n\"):gmatch(\"(.-)\\n\") do\
+    local row = raw:match(\"^%s*|(.*)$\")\
+    if row and row:find(\"-\", 1, true) and row:match(\"^[%s|:%-]+$\") then -- |---|---| under a row makes it the header\
+      if #rows > 0 then rows[#rows].head = true end\
+    elseif row then\
+      local r = {}\
+      for cell in (row:gsub(\"|%s*$\", \"\") .. \"|\"):gmatch(\"([^|]*)|\") do r[#r + 1] = inline(cell:match(\"^%s*(.-)%s*$\")) end\
+      rows[#rows + 1] = r\
+    else\
+      flush()\
+      local h, title = raw:match(\"^(#+)%s*(.*)$\")\
+      local item = raw:match(\"^%s*[%*%-]%s+(.*)$\")\
+      if h then emit(#h == 1 and \"h1\" or \"h2\", inline(title), 0)\
+      elseif raw:match(\"^%s*%-%-%-+%s*$\") then\
+        local cells = {} for k = 1, w do cells[k] = { \"\\140\" } end\
+        lines[#lines + 1] = { kind = \"rule\", heading = false, cells = cells }\
+      elseif item then\
+        local cells = inline(item)\
+        table.insert(cells, 1, { \" \" }) table.insert(cells, 1, { \"\\7\" })\
+        emit(\"item\", cells, 2)\
+      elseif raw:match(\"^>\") then\
+        local cells = inline(raw:match(\"^>%s?(.*)$\"))\
+        table.insert(cells, 1, { \" \" })\
+        emit(\"quote\", cells, 1)\
+      else emit(nil, inline(raw), 0) end\
+    end\
+  end\
+  flush()\
+  for _, l in ipairs(links) do l.line = l.line or #lines end -- cut off a narrow table: still somewhere to scroll to\
   return lines, links\
 end\
 \
@@ -6199,20 +6282,21 @@ local function pageFor(src, path)\
       for code, o in pairs(t.orders) do\
         if o.acct == net.account(src) then out[#out + 1] = (\"code %s: %d x %s, type it at the shop to collect\"):format(code, o.qty, label(t, o.item)) end\
       end\
-      if #out == 1 then out[2] = \"None waiting.\" end\
-      out[#out + 1] = \"[Back to the shop](/)\"\
+      if #out == 1 then out[2] = \"~None waiting.~\" end\
+      out[#out + 1] = \"\"\
+      out[#out + 1] = \"[!Back to the shop](/)\"\
     else\
       local n = inStock()\
       out[1] = \"# Shop at \" .. s.name\
       for name, it in pairs(t.items) do\
-        local line = (\"%s: %d pog each, %d in stock\"):format(label(t, name), it.price, n[name] or 0)\
+        local line = (\"* %s: %d pog each, %d in stock \"):format(label(t, name), it.price, n[name] or 0)\
         for _, q in ipairs({ 1, 16, 64 }) do\
-          if (n[name] or 0) >= q then line = line .. (\"  [Buy %d](pay:%s/%d/buy %s %d)\"):format(q, s.name, it.price * q, name, q) end\
+          if (n[name] or 0) >= q then line = line .. (\" [!Buy %d](pay:%s/%d/buy %s %d)\"):format(q, s.name, it.price * q, name, q) end\
         end\
         out[#out + 1] = line\
       end\
       out[#out + 1] = \"\"\
-      out[#out + 1] = \"After paying, see [your orders](/orders) for the pickup code.\"\
+      out[#out + 1] = \"> After paying, see [your orders](/orders) for the pickup code.\"\
     end\
     return table.concat(out, \"\\n\")\
   end)\
@@ -6373,20 +6457,23 @@ end\
 \
 local function clamp(v) return math.max(0, math.min(v, #lines - (h - 2))) end\
 \
+-- Colours by line kind (blit hex): text and background. Light page, blue headings, grey boxes.\
+local LOOK = { h1 = { \"0\", \"b\" }, h2 = { \"b\", \"0\" }, rule = { \"8\", \"0\" }, quote = { \"f\", \"8\" }, head = { \"0\", \"7\" } }\
 local function draw()\
   bar(1, \" \" .. (addr or \"\"))\
   for row = 1, h - 2 do\
-    local line = lines[scroll + row]\
+    local line = lines[scroll + row] or { cells = {} }\
+    local look = LOOK[line.kind] or { \"f\", line.alt and \"8\" or \"0\" }\
     local text, fg, bg = {}, {}, {}\
-    for _, cell in ipairs(line and line.cells or {}) do\
-      local picked = cell[2] and cell[2] == sel\
+    for _, cell in ipairs(line.cells) do\
+      local id = cell[2]\
       text[#text + 1] = cell[1]\
-      fg[#fg + 1] = picked and \"f\" or cell[2] and \"3\" or line.heading and \"4\" or \"0\" -- black, light blue, yellow, white\
-      bg[#bg + 1] = picked and \"3\" or \"f\"\
+      fg[#fg + 1] = id == sel and id and \"f\" or id and (links[id].button and \"0\" or \"b\") or cell[3] and \"7\" or look[1]\
+      bg[#bg + 1] = id == sel and id and \"4\" or id and links[id].button and \"d\" or look[2] -- picked yellow, buttons green\
     end\
     local pad = w - #text\
     term.setCursorPos(1, row + 1)\
-    term.blit(table.concat(text) .. (\" \"):rep(pad), table.concat(fg) .. (\"0\"):rep(pad), table.concat(bg) .. (\"f\"):rep(pad))\
+    term.blit(table.concat(text) .. (\" \"):rep(pad), table.concat(fg) .. look[1]:rep(pad), table.concat(bg) .. look[2]:rep(pad))\
   end\
   bar(h, \" g go  b back  r reload  tab/enter link  q quit\")\
 end\
@@ -6450,18 +6537,18 @@ term.setBackgroundColour(colours.black)\
 term.clear()\
 term.setCursorPos(1, 1)\
 ",
-["pogos/files.txt"] = "build 2026-12-21 17:16\
+["pogos/files.txt"] = "build 2026-12-21 17:41\
 pog/box.lua f6b24f55cbd42722c34e41a6b0f20004d14b9efadca3589fed5a68e7a183b22a\
 pog/chacha20.lua a334b89415809e80d4bf56589c07dbb7804662516400a8f80c5b493d4a2e0ebd\
 pog/client.lua e94c416e98f82d3c2e65f79ab030bc106cd4f502593aa9a230c0910a8ecdf670\
 pog/db.lua 72ce2ed7857015fedd8583bf66588d71e901f8e11b08484631e0275a00376ed6\
 pog/e2e.lua e1d999f673b696d5ffb07649ecf240c8d23f0317f3e063cf8b039757acad07a9\
 pog/net.lua 366ae24d2f4e5a415f32f3cbfb627f6466b34cb24d9a6733dfd20faa86c8157f\
-pogos/apps/about.lua 412a655882a1a173df5132c64d6510cc1a6acfead27e69f0cb78fd5d4f28aa13\
+pogos/apps/about.lua 0a3d861f0401a22ad996bbb35faff55fd5a1cfcc228a8e682f3643cb37dba077\
 pogos/apps/bank.lua b9174102b29e4f297e623b7a72a02d123f627adc6f702d344fefcab80b7d5842\
 pogos/apps/cloud.lua 74bfdfd569f938a1a5aea4d06277374c36cc26bf24610dabbb7d8a37b6564da4\
-pogos/apps/control.lua 97315c6b8d27e793a1d6325d4c107a0197553e7826cbd992002a0913c0889d99\
-pogos/apps/explorer.lua bd0fbe3a999c5253d682f4c803f226364e0ca0cc4abfec8f07d1cdb2d7939c4d\
+pogos/apps/control.lua 7d8e52df1445c646de877729442436d77f4ecb392eab63d9ffbb0f2dc35cd990\
+pogos/apps/explorer.lua 396bdb94592b5842774c0ce7197f4bfc72cf777e078c140fcad017d896b3d1a3\
 pogos/apps/files.lua b15533493dacab913e23354d44bf2c6cb343fa60b8cb444d334fc86577a9e836\
 pogos/apps/mail.lua 3e28232d37cdd10bfb65a0a59a512fb735a23896418798d35a37b7407d16086a\
 pogos/apps/media.lua 74c3757fba81bc51781d3818bfb511d87375981ab4b3fd7394b1a5ff1b3c380f\
@@ -6480,7 +6567,7 @@ pogos/setup.lua 2714470fa464cff094f3119b22f13e099b37087d4e446a1b522dfbac804aba1c
 pogos/ui.lua c1e68c1095950e940a98458f9b64f67269f0a95bcfeff496b269a5174dc7ea93\
 pogos/update.lua 98eafd5f519e3ef4bde90e73afa8c475be334ad15fc58be4cc12eb8b15cd91fd\
 pogos/wm.lua db1297d678cbe151fe0b844fce53acdc3eba9eac35706cb1b210fd42af3259c7\
-pog/page.lua 5970b1a1ba3d31c577648baef1ad364e4c09039c85d6be871bcb87d931346682\
+pog/page.lua 3aa172afb895617d0c0fa71de6a88e14c0191bbe1805e0b79474301afc364f4b\
 pog/rpc.lua fc1cb7352a5cb02b02c4a9b66cee86c209b8b0a2545c2aea73c7c268e501633c\
 pog/sha256.lua 03e71702708462e97eca3d2b529d980b8773fd37d1c3644a7604a7ceea844f9f\
 pogos/bin/pogbank.lua 5ac1c444c8abbeee8160c81ba3894658b0c00caff8a518dfa1253322be8b12c1\
@@ -6493,9 +6580,9 @@ pogos/bin/pogping.lua f8a8ac4ba311a1134d7bde102312fdb799b81edc9f5eaa41527b1dd7b1
 pogos/bin/pogreg.lua 9f69ce9cec003f0928a443e89fb31a3d9bf3bdcaf637c15ce169ef93ce4435a1\
 pogos/bin/pogserve.lua 1ee1b53fa5c2dabb53ec17fa1be6d4249ecc008969a71383aa3f3314126ba726\
 pogos/bin/pogsetup.lua 7923ecd0d8db0cab64577a0d1beeb3ec7f40395bc5969595da0d341c55858e99\
-pogos/bin/pogshop.lua a37587dabdd7a6757b83bf008ab1b565cf0e75bee43e8352f904a92c23db03a6\
+pogos/bin/pogshop.lua 7921a4ab9bc4819e4aad249f081870436c14b7e1f581abfface1259444b194d8\
 pogos/bin/pogsite.lua 3cde40f230101bdb128345b63f10dac568fe9a5878a1ad44d20f706069ba12fb\
-pogos/bin/pogweb.lua dc750edceaf54daf990d5a5095761e321a2efb9a64d725a3610285a3c48881f2\
+pogos/bin/pogweb.lua 155d1d4730499cbed49a2c2383043219cc97fc450c293d6fce65a2401f8d3971\
 ",
 }
 -- PogOS Setup. The build script (tools/build.lua) puts `local FILES = { [path] = content }` above
