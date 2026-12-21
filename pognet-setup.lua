@@ -2087,15 +2087,19 @@ for i = 1, #bits - 3, 4 do out[#out + 1] = (\"%x\"):format(bits[i] * 8 + bits[i 
 return table.concat(out)\
 end\
 local function fromCdn()\
-local body = fetch(\"https://data.jsdelivr.com/v1/packages/gh/\" .. REPO .. \"@main?structure=flat\")\
+local ok, refs = pcall(fetch, \"https://github.com/\" .. REPO .. \".git/info/refs?service=git-upload-pack\")\
+local at = ok and refs:match(\"(\" .. (\"%x\"):rep(40) .. \") HEAD\")\
+if at and at == seen then return end\
+local ver = \"@\" .. (at or \"main\")\
+local body = fetch(\"https://data.jsdelivr.com/v1/packages/gh/\" .. REPO .. ver .. \"?structure=flat\")\
 local t = textutils.unserializeJSON(body)\
 if type(t) ~= \"table\" or type(t.files) ~= \"table\" then error(\"can't read jsDelivr's copy of the repo\", 0) end\
-local mark = sha.digest(body)\
+local mark = at or sha.digest(body)\
 if mark == seen then return end\
 local list = {}\
 for _, f in ipairs(t.files) do\
 local p = tostring(f.name):sub(2)\
-list[#list + 1] = { path = p, id = hex(tostring(f.hash)), url = \"https://cdn.jsdelivr.net/gh/\" .. REPO .. \"@main/\" .. p }\
+list[#list + 1] = { path = p, id = hex(tostring(f.hash)), url = \"https://cdn.jsdelivr.net/gh/\" .. REPO .. ver .. \"/\" .. p }\
 end\
 return mark, list\
 end\
@@ -2987,9 +2991,9 @@ end\
 ",
 }
 local roles = {
-  customer = { "pog/sha256.lua", "pog/chacha20.lua", "pog/net.lua", "pog/client.lua", "pog/rpc.lua", "pog/box.lua", "pog/e2e.lua", "pog/page.lua", "pog/db.lua", "pogsetup.lua", "pogping.lua", "pogbench.lua", "pogweb.lua", "pogserve.lua", "pogbank.lua", "pogmail.lua", "pogfiles.lua", "pogreg.lua", "pogshop.lua", "pogget.lua", "pogsite.lua", "pogchat.lua", "examples/forum.lua" },
   dc = { "pog/sha256.lua", "pog/chacha20.lua", "pog/net.lua", "pog/client.lua", "pog/rpc.lua", "pog/box.lua", "pog/e2e.lua", "pog/page.lua", "pog/db.lua", "pogsetup.lua", "pogping.lua", "pogbench.lua", "pogweb.lua", "pogserve.lua", "pogbank.lua", "pogmail.lua", "pogfiles.lua", "pogreg.lua", "pogshop.lua", "pogget.lua", "pogsite.lua", "pogchat.lua", "examples/forum.lua", "pogregd.lua", "pogbankd.lua", "pogmaild.lua", "pogfilesd.lua", "pogsearchd.lua", "pogappsd.lua", "pogsitesd.lua", "pogmarketd.lua", "pogchatd.lua" },
   pop = { "pog/sha256.lua", "pog/chacha20.lua", "pog/net.lua", "pog/db.lua", "pop.lua" },
+  customer = { "pog/sha256.lua", "pog/chacha20.lua", "pog/net.lua", "pog/client.lua", "pog/rpc.lua", "pog/box.lua", "pog/e2e.lua", "pog/page.lua", "pog/db.lua", "pogsetup.lua", "pogping.lua", "pogbench.lua", "pogweb.lua", "pogserve.lua", "pogbank.lua", "pogmail.lua", "pogfiles.lua", "pogreg.lua", "pogshop.lua", "pogget.lua", "pogsite.lua", "pogchat.lua", "examples/forum.lua" },
 }
 local SERVICES = { registry = "pogregd", bank = "pogbankd", mail = "pogmaild", files = "pogfilesd", search = "pogsearchd",
 apps = "pogappsd", sites = "pogsitesd", market = "pogmarketd", chat = "pogchatd" }
