@@ -1574,6 +1574,20 @@ local db = require(\"pog.db\")\
 local DB = \"/pog/search.db\"\
 local MAX, PER_HOST, WORDS = 200, 30, 60\
 local EVERY, WAIT, STALE, FAILS = 3, 5, 3600 * 1000, 3\
+local LEN = settings.get(\"pog.season.days\", 8)\
+local cmd, n, d = ...\
+if cmd == \"season\" and tonumber(n) and tonumber(n) >= 1 and tonumber(n) <= 12 then\
+settings.set(\"pog.season.offset\", ((n - 1) * LEN + (tonumber(d) or 1) - 1 - (os.day() - 1)) % (12 * LEN))\
+settings.save()\
+return print(\"season set: the home page shows it from now on\")\
+elseif cmd then return print(\"usage: pogsearchd [season <1-12, 1 = Early Spring> [day]]\") end\
+local function world()\
+local days = os.day() - 1 + settings.get(\"pog.season.offset\", 0)\
+local sub, t = math.floor(days / LEN) % 12, os.time()\
+local season = ({ \"Spring\", \"Summer\", \"Autumn\", \"Winter\" })[math.floor(sub / 3) + 1]\
+return (\"%s %s %s, day %d of %d\"):format(({ \"\\5\", \"\\15\", \"\\6\", \"*\" })[math.floor(sub / 3) + 1], ({ \"Early\", \"Mid\", \"Late\" })[sub % 3 + 1],\
+season, days % LEN + 1, LEN), (\"Day %d, %02d:%02d%s\"):format(os.day(), math.floor(t), math.floor(t % 1 * 60), (t < 6 or t >= 18) and \" (night)\" or \"\")\
+end\
 local s = assert(require(\"pog.client\").connect({ host = \"search\" }))\
 local idx = db.load(DB)\
 idx.pages, idx.queue, idx.banned = idx.pages or {}, idx.queue or {}, idx.banned or {}\
@@ -1680,8 +1694,12 @@ local sites = {}\
 for a in pairs(pages) do sites[hostOf(a)] = true end\
 local n = 0 for _ in pairs(sites) do n = n + 1 end\
 local np = 0 for _ in pairs(pages) do np = np + 1 end\
-return (\"# PogSearch\\n> Find pages on every pognet site.\\n\\n[!?Search](/find?q=)\\n\\n---\\n~%d pages from %d sites.%s~\\n[?Add your site](/add?site=)\\n\")\
-:format(np, n, np == 0 and \" Nothing yet: add a site!\" or \"\")\
+local season, clock = world()\
+local go = {}\
+for _, x in ipairs({ \"apps\", \"market\", \"chat\", \"sites\" }) do go[#go + 1] = (\"[!%s](%s)\"):format(x:sub(1, 1):upper() .. x:sub(2), net.service(x)) end\
+return table.concat({ \"# PogSearch\", \"> \" .. season, \"> \" .. clock, \"\", \"[!?  Search pognet  ](/find?q=)\", \"\",\
+\"## Explore\", table.concat(go, \" \"), \"\", \"---\",\
+(\"~%d pages from %d sites.%s~ [?Add your site](/add?site=)\"):format(np, n, np == 0 and \" Nothing yet: add a site!\" or \"\") }, \"\\n\")\
 end\
 local function serve(src, path, q)\
 local owner = net.account(src) == net.account(s.name)\
@@ -2723,8 +2741,8 @@ end\
 ",
 }
 local roles = {
-  dc = { "pog/sha256.lua", "pog/chacha20.lua", "pog/net.lua", "pog/client.lua", "pog/rpc.lua", "pog/box.lua", "pog/e2e.lua", "pog/page.lua", "pog/db.lua", "pogsetup.lua", "pogping.lua", "pogbench.lua", "pogweb.lua", "pogserve.lua", "pogbank.lua", "pogmail.lua", "pogfiles.lua", "pogreg.lua", "pogshop.lua", "pogget.lua", "pogsite.lua", "pogchat.lua", "examples/forum.lua", "pogregd.lua", "pogbankd.lua", "pogmaild.lua", "pogfilesd.lua", "pogsearchd.lua", "pogappsd.lua", "pogsitesd.lua", "pogmarketd.lua", "pogchatd.lua" },
   pop = { "pog/sha256.lua", "pog/chacha20.lua", "pog/net.lua", "pog/db.lua", "pop.lua" },
+  dc = { "pog/sha256.lua", "pog/chacha20.lua", "pog/net.lua", "pog/client.lua", "pog/rpc.lua", "pog/box.lua", "pog/e2e.lua", "pog/page.lua", "pog/db.lua", "pogsetup.lua", "pogping.lua", "pogbench.lua", "pogweb.lua", "pogserve.lua", "pogbank.lua", "pogmail.lua", "pogfiles.lua", "pogreg.lua", "pogshop.lua", "pogget.lua", "pogsite.lua", "pogchat.lua", "examples/forum.lua", "pogregd.lua", "pogbankd.lua", "pogmaild.lua", "pogfilesd.lua", "pogsearchd.lua", "pogappsd.lua", "pogsitesd.lua", "pogmarketd.lua", "pogchatd.lua" },
   customer = { "pog/sha256.lua", "pog/chacha20.lua", "pog/net.lua", "pog/client.lua", "pog/rpc.lua", "pog/box.lua", "pog/e2e.lua", "pog/page.lua", "pog/db.lua", "pogsetup.lua", "pogping.lua", "pogbench.lua", "pogweb.lua", "pogserve.lua", "pogbank.lua", "pogmail.lua", "pogfiles.lua", "pogreg.lua", "pogshop.lua", "pogget.lua", "pogsite.lua", "pogchat.lua", "examples/forum.lua" },
 }
 local SERVICES = { registry = "pogregd", bank = "pogbankd", mail = "pogmaild", files = "pogfilesd", search = "pogsearchd",
