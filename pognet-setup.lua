@@ -2086,9 +2086,11 @@ for c in b64:gmatch(\"[%w%+/]\") do local n = B64:find(c, 1, true) - 1 for i = 5
 for i = 1, #bits - 3, 4 do out[#out + 1] = (\"%x\"):format(bits[i] * 8 + bits[i + 1] * 4 + bits[i + 2] * 2 + bits[i + 3]) end\
 return table.concat(out)\
 end\
+local gitWarned\
 local function fromCdn()\
 local ok, refs = pcall(fetch, \"https://github.com/\" .. REPO .. \".git/info/refs?service=git-upload-pack\")\
 local at = ok and refs:match(\"(\" .. (\"%x\"):rep(40) .. \") HEAD\")\
+if not at and not gitWarned then print(\"github: no latest commit from github.com (\" .. tostring(ok and \"odd answer\" or refs) .. \"): jsDelivr's main may be hours old\") gitWarned = true end\
 if at and at == seen then return end\
 local ver = \"@\" .. (at or \"main\")\
 local body = fetch(\"https://data.jsdelivr.com/v1/packages/gh/\" .. REPO .. ver .. \"?structure=flat\")\
@@ -2103,12 +2105,26 @@ list[#list + 1] = { path = p, id = hex(tostring(f.hash)), url = \"https://cdn.js
 end\
 return mark, list\
 end\
-local warned\
+local function fromRaw()\
+local body = fetch(\"https://raw.githubusercontent.com/\" .. REPO .. \"/main/apps.txt\")\
+local commit = body:match(\"^commit (%x+)\") or error(\"apps.txt has no commit line\", 0)\
+if commit == seen then return end\
+local list = {}\
+for id, p in body:gmatch(\"blob (%x+)\\t([^\\n]+)\") do\
+list[#list + 1] = { path = p, id = id, url = \"https://raw.githubusercontent.com/\" .. REPO .. \"/\" .. commit .. \"/\" .. p }\
+end\
+return commit, list\
+end\
+local warned, rawWarned\
 local function github()\
 local ok, mark, list = pcall(fromApi)\
 if not ok then\
-if not warned then print(\"github: \" .. tostring(mark) .. \": using jsDelivr's copy\") warned = true end\
+if not warned then print(\"github: \" .. tostring(mark) .. \": using the repo's apps.txt\") warned = true end\
+ok, mark, list = pcall(fromRaw)\
+if not ok then\
+if not rawWarned then print(\"github: no apps.txt (\" .. tostring(mark) .. \"): using jsDelivr's copy\") rawWarned = true end\
 mark, list = fromCdn()\
+end\
 end\
 if not mark then return end\
 local found = {}\
@@ -2991,9 +3007,9 @@ end\
 ",
 }
 local roles = {
-  dc = { "pog/sha256.lua", "pog/chacha20.lua", "pog/net.lua", "pog/client.lua", "pog/rpc.lua", "pog/box.lua", "pog/e2e.lua", "pog/page.lua", "pog/db.lua", "pogsetup.lua", "pogping.lua", "pogbench.lua", "pogweb.lua", "pogserve.lua", "pogbank.lua", "pogmail.lua", "pogfiles.lua", "pogreg.lua", "pogshop.lua", "pogget.lua", "pogsite.lua", "pogchat.lua", "examples/forum.lua", "pogregd.lua", "pogbankd.lua", "pogmaild.lua", "pogfilesd.lua", "pogsearchd.lua", "pogappsd.lua", "pogsitesd.lua", "pogmarketd.lua", "pogchatd.lua" },
-  pop = { "pog/sha256.lua", "pog/chacha20.lua", "pog/net.lua", "pog/db.lua", "pop.lua" },
   customer = { "pog/sha256.lua", "pog/chacha20.lua", "pog/net.lua", "pog/client.lua", "pog/rpc.lua", "pog/box.lua", "pog/e2e.lua", "pog/page.lua", "pog/db.lua", "pogsetup.lua", "pogping.lua", "pogbench.lua", "pogweb.lua", "pogserve.lua", "pogbank.lua", "pogmail.lua", "pogfiles.lua", "pogreg.lua", "pogshop.lua", "pogget.lua", "pogsite.lua", "pogchat.lua", "examples/forum.lua" },
+  pop = { "pog/sha256.lua", "pog/chacha20.lua", "pog/net.lua", "pog/db.lua", "pop.lua" },
+  dc = { "pog/sha256.lua", "pog/chacha20.lua", "pog/net.lua", "pog/client.lua", "pog/rpc.lua", "pog/box.lua", "pog/e2e.lua", "pog/page.lua", "pog/db.lua", "pogsetup.lua", "pogping.lua", "pogbench.lua", "pogweb.lua", "pogserve.lua", "pogbank.lua", "pogmail.lua", "pogfiles.lua", "pogreg.lua", "pogshop.lua", "pogget.lua", "pogsite.lua", "pogchat.lua", "examples/forum.lua", "pogregd.lua", "pogbankd.lua", "pogmaild.lua", "pogfilesd.lua", "pogsearchd.lua", "pogappsd.lua", "pogsitesd.lua", "pogmarketd.lua", "pogchatd.lua" },
 }
 local SERVICES = { registry = "pogregd", bank = "pogbankd", mail = "pogmaild", files = "pogfilesd", search = "pogsearchd",
 apps = "pogappsd", sites = "pogsitesd", market = "pogmarketd", chat = "pogchatd" }
