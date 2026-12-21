@@ -1069,7 +1069,7 @@ elseif not cmd then\
 local r, err = rpc.call(s, SITES, { op = \"list\" })\
 if not r then return print(err) end\
 for p, n in pairs(r.pages) do print((\"%s  %d bytes\"):format(p, n)) end\
-print((\"%d of %d KB used. Site: %s\"):format(r.used // 1024, r.quota // 1024, home))\
+print((\"%d of %d KB used. Site: %s\"):format(math.floor(r.used / 1024), math.floor(r.quota / 1024), home))\
 else\
 print(\"usage: pogsite [push [folder] | rm <page>]\")\
 end\
@@ -1638,7 +1638,7 @@ if not okPath(p) or type(data) ~= \"string\" then error(\"bad file name \" .. to
 sums[p], size = sha.digest(data), size + #data\
 end\
 if not official(name) and not req.files[name .. \".lua\"] then error(\"an app needs \" .. name .. \".lua: that's what runs\", 0) end\
-if size > (official(name) and OFFICIAL_MAX or APP_MAX) then error((\"too big: %d KB\"):format(size // 1024), 0) end\
+if size > (official(name) and OFFICIAL_MAX or APP_MAX) then error((\"too big: %d KB\"):format(math.floor(size / 1024)), 0) end\
 return apps(function(t)\
 local old, mine, total = t[name], 0, size\
 if old and old.owner ~= acct and acct ~= DC then error(name .. \" belongs to \" .. old.owner, 0) end\
@@ -1742,7 +1742,7 @@ end\
 return db.update(file(acct), function(t)\
 local old = t[req.path]\
 t[req.path] = req.data\
-if used(t) > QUOTA then t[req.path] = old error(\"over your \" .. QUOTA // 1024 .. \" KB\", 0) end\
+if used(t) > QUOTA then t[req.path] = old error(\"over your \" .. math.floor(QUOTA / 1024) .. \" KB\", 0) end\
 return { used = used(t), quota = QUOTA }\
 end)\
 end,\
@@ -2481,9 +2481,9 @@ end\
 ",
 }
 local roles = {
+  customer = { "pog/sha256.lua", "pog/chacha20.lua", "pog/net.lua", "pog/client.lua", "pog/rpc.lua", "pog/box.lua", "pog/e2e.lua", "pog/page.lua", "pog/db.lua", "pogsetup.lua", "pogping.lua", "pogbench.lua", "pogweb.lua", "pogserve.lua", "pogbank.lua", "pogmail.lua", "pogfiles.lua", "pogreg.lua", "pogshop.lua", "pogget.lua", "pogsite.lua", "pogchat.lua", "examples/forum.lua" },
   pop = { "pog/sha256.lua", "pog/chacha20.lua", "pog/net.lua", "pog/db.lua", "pop.lua" },
   dc = { "pog/sha256.lua", "pog/chacha20.lua", "pog/net.lua", "pog/client.lua", "pog/rpc.lua", "pog/box.lua", "pog/e2e.lua", "pog/page.lua", "pog/db.lua", "pogsetup.lua", "pogping.lua", "pogbench.lua", "pogweb.lua", "pogserve.lua", "pogbank.lua", "pogmail.lua", "pogfiles.lua", "pogreg.lua", "pogshop.lua", "pogget.lua", "pogsite.lua", "pogchat.lua", "examples/forum.lua", "pogregd.lua", "pogbankd.lua", "pogmaild.lua", "pogfilesd.lua", "pogsearchd.lua", "pogappsd.lua", "pogsitesd.lua", "pogmarketd.lua", "pogchatd.lua" },
-  customer = { "pog/sha256.lua", "pog/chacha20.lua", "pog/net.lua", "pog/client.lua", "pog/rpc.lua", "pog/box.lua", "pog/e2e.lua", "pog/page.lua", "pog/db.lua", "pogsetup.lua", "pogping.lua", "pogbench.lua", "pogweb.lua", "pogserve.lua", "pogbank.lua", "pogmail.lua", "pogfiles.lua", "pogreg.lua", "pogshop.lua", "pogget.lua", "pogsite.lua", "pogchat.lua", "examples/forum.lua" },
 }
 -- (installer body, appended by tools/pack.lua after the files and roles tables)
 local SERVICES = { registry = "pogregd", bank = "pogbankd", mail = "pogmaild", files = "pogfilesd", search = "pogsearchd",
