@@ -509,22 +509,35 @@ end\
 ["pogos/apps/cloud.lua"] = "-- PogFiles: your cloud storage at files.dc.pognet, the same store as the pogfiles tool.\
 -- Files are encrypted on this computer with your pog.e2e key first: the DC can't read them.\
 package.path = \"/?.lua;\" .. package.path\
-local net, rpc, box, sha = require(\"pog.net\"), require(\"pog.rpc\"), require(\"pog.box\"), require(\"pog.sha256\")\
+local net, rpc, box = require(\"pog.net\"), require(\"pog.rpc\"), require(\"pog.box\")\
+local backup = require(\"pogos.backup\")\
 local ui = pogos.ui\
 local root = term.current()\
-local FILES, MAX = net.service(\"files\"), 8 * 1024\
+local FILES, MAX = net.service(\"files\"), backup.MAX\
 local DOCS = pogos.home .. \"/Documents\"\
 \
 local files, used, quota, sel, top, armed = {}, 0, 0, nil, 0, nil\
 local msg = \"Loading...\"\
 local key -- made on first use: pog.e2e creates the key file if this computer has none\
+local view, plans, plan, expires, buying = \"files\", {}, nil, nil, nil -- view: files | plans\
 \
-local function call(req)\
+local function call(req, svc)\
   local s = pogos.net.session()\
   if not s then return nil, \"Offline: open Network Connections\" end\
-  local r, err = rpc.call(s, FILES, req, 10)\
+  local r, err = rpc.call(s, svc or FILES, req, 10)\
   if not r then return nil, \"PogFiles: \" .. tostring(err) end\
   return r\
+end\
+\
+local function loadPlans()\
+  local r, err = call({ op = \"plans\" })\
+  if not r then msg = err return end\
+  plans, plan, expires, buying = type(r.plans) == \"table\" and r.plans or {}, r.current, tonumber(r.expires), nil\
+end\
+\
+local function planName(id)\
+  for _, p in ipairs(plans) do if p.id == id then return tostring(p.name) end end\
+  return tostring(id or \"Free\")\
 end\
 \
 -- Server names become local paths: a plain file name only.\
@@ -533,7 +546,7 @@ local function safe(n) return type(n) == \"string\" and n ~= \"\" and not n:find
 local function refresh()\
   local r, err = call({ op = \"list\" })\
   if not r then msg = err return end\
-  files, used, quota = {}, tonumber(r.used) or 0, tonumber(r.quota) or 0\
+  files, used, quota, plan, expires = {}, tonumber(r.used) or 0, tonumber(r.quota) or 0, r.plan, tonumber(r.expires)\
   for _, f in ipairs(type(r.files) == \"table\" and r.files or {}) do\
     if type(f) == \"table\" and safe(f.name) then files[#files + 1] = { name = f.name, size = tonumber(f.size) or 0 } end\
   end\
@@ -543,8 +556,30 @@ local function refresh()\
 end\
 \
 local function getKey()\
-  key = key or sha.hmac(require(\"pog.e2e\").key(true), \"files\")\
+  key = key or backup.key()\
   return key\
+end\
+\
+-- Pay the files server from Pog Wallet; it starts the plan when the bank tells it.\
+local function buy(p)\
+  local r, err = call({ op = \"pay\", to = FILES, amount = p.price, memo = \"plan:\" .. tostring(p.id) }, net.service(\"bank\"))\
+  if not r then msg = err return end\
+  sleep(1)\
+  loadPlans()\
+  msg = plan == p.id and (\"%s plan active. %d pog left.\"):format(tostring(p.name), tonumber(r.balance) or 0) or \"Paid: the plan starts in a moment. Press \\21.\"\
+end\
+\
+local function backupNow(w, h)\
+  local s = pogos.net.session()\
+  if not s then msg = \"Offline: open Network Connections\" return end\
+  local sent, skipped = backup.run(s, pogos.home, function(n)\
+    ui.fill(root, 1, h, w, 1, colors.lightGray)\
+    ui.text(root, 1, h, ui.trunc(\"Backing up \" .. n .. \"...\", w), colors.black, colors.lightGray)\
+  end)\
+  if not sent then msg = \"Backup stopped: \" .. tostring(skipped) return end\
+  refresh() -- before the message: it sets its own\
+  msg = (\"Backed up %d changed file(s)\"):format(sent) .. (#skipped > 0 and (\"; skipped %d (name or over 8 KB)\"):format(#skipped) or \"\")\
+  view = \"plans\"\
 end\
 \
 local function upload(w, h)\
@@ -552,11 +587,12 @@ local function upload(w, h)\
   ui.text(root, 1, h, \"File:\", colors.black, colors.lightGray)\
   local path = ui.input(root, 7, h, w - 7, { default = DOCS .. \"/\" })\
   if not path or path == \"\" or fs.isDir(path) then msg = nil return end\
-  local f = fs.open(path, \"r\")\
+  local f = fs.open(path, \"rb\")\
   if not f then msg = \"No such file: \" .. path return end\
   local data = f.readAll() or \"\"\
   f.close()\
   if #data > MAX then msg = \"Too big: max \" .. MAX / 1024 .. \" KB per file\" return end\
+  if not backup.okName(fs.getName(path)) then msg = \"PogFiles names: letters, digits, - _ . only\" return end\
   local r, err = call({ op = \"put\", name = fs.getName(path), data = box.seal(getKey(), data) })\
   if not r then msg = err return end\
   refresh()\
@@ -570,11 +606,33 @@ local function download(name)\
   if not data then msg = \"Can't decrypt: this computer has a different pog.e2e key\" return end\
   local path, n = DOCS .. \"/\" .. name, 1\
   while fs.exists(path) do n = n + 1 path = DOCS .. \"/\" .. name .. \".\" .. n end -- never overwrite a local file\
-  local f = fs.open(path, \"w\")\
+  local f = fs.open(path, \"wb\")\
   if not f then msg = \"Can't write \" .. path return end\
   f.write(data)\
   f.close()\
   msg = \"Saved to \" .. path:gsub(\"^\" .. pogos.home:gsub(\"%p\", \"%%%0\"), \"~\")\
+end\
+\
+local function drawPlans(w, h, b)\
+  b.back = ui.button(root, 1, 2, \"\\17 Back\", colors.black, colors.lightGray)\
+  local y = 4\
+  ui.text(root, 2, 3, ui.trunc(\"Plan: \" .. planName(plan) .. (expires and os.date(\" until %d %b\", math.floor(expires / 1000)) or \"\"), w - 2), colors.black, colors.white)\
+  b.plans = {}\
+  for i, p in ipairs(plans) do\
+    local on = p.id == plan\
+    local price = (tonumber(p.price) or 0) == 0 and \"free\" or (\"%s pog/%s days\"):format(tostring(p.price), tostring(p.days or 30))\
+    local line = (\"%s %-5s %4d KB  %s\"):format(on and \"\\7\" or \" \", tostring(p.name), math.floor((tonumber(p.quota) or 0) / 1024), price)\
+    ui.fill(root, 1, y, w, 1, buying == p.id and colors.cyan or colors.white)\
+    ui.text(root, 1, y, ui.trunc(line, w), on and colors.green or colors.black, buying == p.id and colors.cyan or colors.white)\
+    b.plans[i] = { x = 1, y = y, w = w, h = 1, p = p }\
+    y = y + 1\
+  end\
+  y = y + 1\
+  ui.text(root, 2, y, \"Back up My Documents\", colors.black, colors.white)\
+  b.now = ui.button(root, 2, y + 1, \"Back up now\", colors.white, colors.green)\
+  b.auto = ui.button(root, 16, y + 1, \"Auto: \" .. (settings.get(\"pogos.backup\", false) and \"On\" or \"Off\"), colors.black, colors.lightGray)\
+  local last = settings.get(\"pogos.backupLast\")\
+  ui.text(root, 2, y + 2, ui.trunc(last and os.date(\"Last backup %d %b %H:%M\", math.floor(last / 1000)) or \"Not backed up yet\", w - 2), colors.gray, colors.white)\
 end\
 \
 refresh()\
@@ -586,28 +644,49 @@ while true do\
   ui.text(root, 2, 1, \"PogFiles\", colors.white, colors.blue)\
   ui.fill(root, 1, 2, w, 1, colors.lightGray)\
   local b, x = {}, 1\
-  for _, k in ipairs({ { \"up\", \"Upload\" }, { \"down\", w < 39 and \"Get\" or \"Download\" }, { \"del\", armed and \"Sure?\" or \"Delete\" }, { \"ref\", \"\\21\" } }) do\
-    b[k[1]] = ui.button(root, x, 2, k[2], (k[1] == \"up\" or k[1] == \"ref\" or sel) and colors.black or colors.gray, colors.lightGray)\
-    x = x + #k[2] + 2\
+  if view == \"plans\" then drawPlans(w, h, b)\
+  else\
+    for _, k in ipairs({ { \"up\", \"Upload\" }, { \"down\", w < 39 and \"Get\" or \"Download\" }, { \"del\", armed and \"Sure?\" or \"Delete\" }, { \"ref\", \"\\21\" } }) do\
+      b[k[1]] = ui.button(root, x, 2, k[2], (k[1] == \"up\" or k[1] == \"ref\" or sel) and colors.black or colors.gray, colors.lightGray)\
+      x = x + #k[2] + 2\
+    end\
+    for i = 1, rows do\
+      local f = files[top + i]\
+      if not f then break end\
+      local on = f.name == sel\
+      local bg = on and colors.cyan or colors.white\
+      local size = f.size < 1024 and f.size .. \" B\" or (\"%.1f KB\"):format(f.size / 1024)\
+      ui.fill(root, 1, i + 2, w, 1, bg)\
+      ui.text(root, 2, i + 2, ui.trunc(f.name, w - #size - 3), on and colors.white or colors.black, bg)\
+      ui.text(root, w - #size, i + 2, size, on and colors.white or colors.gray, bg)\
+    end\
+    local more = w < 39 and \"More\" or \"Plans & backup\"\
+    ui.text(root, 2, h - 1, ui.trunc((\"%d/%d KB used\"):format(math.ceil(used / 1024), math.floor(quota / 1024)), w - #more - 4), colors.gray, colors.white)\
+    b.more = ui.button(root, w - #more - 1, h - 1, more, colors.white, colors.blue)\
   end\
-  for i = 1, rows do\
-    local f = files[top + i]\
-    if not f then break end\
-    local on = f.name == sel\
-    local bg = on and colors.cyan or colors.white\
-    local size = f.size < 1024 and f.size .. \" B\" or (\"%.1f KB\"):format(f.size / 1024)\
-    ui.fill(root, 1, i + 2, w, 1, bg)\
-    ui.text(root, 2, i + 2, ui.trunc(f.name, w - #size - 3), on and colors.white or colors.black, bg)\
-    ui.text(root, w - #size, i + 2, size, on and colors.white or colors.gray, bg)\
-  end\
-  ui.text(root, 2, h - 1, ui.trunc((\"%d of %d KB used, encrypted\"):format(math.ceil(used / 1024), math.floor(quota / 1024)), w - 2), colors.gray, colors.white)\
   ui.fill(root, 1, h, w, 1, colors.lightGray)\
   ui.text(root, 1, h, ui.trunc(msg or sel or \"\", w), colors.black, colors.lightGray)\
 \
   local ev, a, cx, cy = os.pullEvent()\
   local wasArmed = armed\
-  if ev == \"mouse_click\" then\
+  if ev == \"mouse_click\" and view == \"plans\" then\
+    local hit\
+    for _, r in ipairs(b.plans) do if ui.hit(r, cx, cy) then hit = r.p end end\
+    if ui.hit(b.back, cx, cy) then view, msg = \"files\", nil\
+    elseif ui.hit(b.now, cx, cy) then backupNow(w, h)\
+    elseif ui.hit(b.auto, cx, cy) then\
+      settings.set(\"pogos.backup\", not settings.get(\"pogos.backup\", false)) settings.save()\
+      msg = settings.get(\"pogos.backup\") and \"My Documents backs up every 15 minutes\" or nil\
+    elseif hit and hit.id ~= plan and (tonumber(hit.price) or 0) > 0 then\
+      if buying ~= hit.id then buying, msg = hit.id, (\"Buy %s for %s pog? Click it again\"):format(tostring(hit.name), tostring(hit.price))\
+      else msg = \"Paying...\" buy(hit) end\
+    elseif hit and hit.id == plan and (tonumber(hit.price) or 0) > 0 then\
+      if buying ~= hit.id then buying, msg = hit.id, (\"Add %s days for %s pog? Click it again\"):format(tostring(hit.days or 30), tostring(hit.price))\
+      else msg = \"Paying...\" buy(hit) end\
+    else buying = nil end\
+  elseif ev == \"mouse_click\" then\
     if ui.hit(b.up, cx, cy) then upload(w, h)\
+    elseif ui.hit(b.more, cx, cy) then view, msg = \"plans\", \"Loading...\" loadPlans() if msg == \"Loading...\" then msg = nil end\
     elseif ui.hit(b.ref, cx, cy) then msg = \"Loading...\" refresh()\
     elseif sel and ui.hit(b.down, cx, cy) then download(sel)\
     elseif sel and ui.hit(b.del, cx, cy) then\
@@ -618,7 +697,7 @@ while true do\
       end\
     elseif cy >= 3 and cy <= rows + 2 and files[top + cy - 2] then sel, msg = files[top + cy - 2].name, nil\
     end\
-  elseif ev == \"mouse_scroll\" then top = math.max(0, math.min(top + a, #files - rows))\
+  elseif ev == \"mouse_scroll\" and view == \"files\" then top = math.max(0, math.min(top + a, #files - rows))\
   end\
   if ev == \"mouse_click\" and armed and armed == wasArmed then armed = nil end -- any other click disarms Delete\
 end\
@@ -652,6 +731,30 @@ local actions = {\
     pogos.settingsChanged()\
     msg = \"Wallpaper: \" .. order[i % #order + 1]\
   end, function() return settings.get(\"pogos.wallpaper\", pogos.edition == \"server\" and \"server\" or \"bliss\") end },\
+  { \"Wallpaper picture\", function()\
+    -- A Paint picture (or any .nfp), from a path or downloaded from a URL into My Documents.\
+    local src = ask(\"File or URL:\", { default = pogos.home .. \"/Documents/\" })\
+    if not src or src == \"\" then return end\
+    local path = src\
+    if src:match(\"^https?://\") then\
+      if not http then msg = \"HTTP is off on this server\" return end\
+      local r, err = http.get(src)\
+      if not r then msg = \"Download failed: \" .. tostring(err) return end\
+      local body = r.readAll() or \"\"\
+      r.close()\
+      local n, base = 1, pogos.home .. \"/Documents/\" .. ((src:match(\"([%w%-_%.]+)$\") or \"wallpaper\"):gsub(\"%.nfp$\", \"\")) .. \".nfp\"\
+      path = base\
+      while fs.exists(path) do n = n + 1 path = base:gsub(\"%.nfp$\", \".\" .. n .. \".nfp\") end\
+      local f = fs.open(path, \"w\")\
+      if not f then msg = \"Can't save \" .. path return end\
+      f.write(body) f.close()\
+    end\
+    if not fs.exists(path) or fs.isDir(path) then msg = \"No such file: \" .. path return end\
+    settings.set(\"pogos.wallpaper\", path)\
+    settings.save()\
+    pogos.settingsChanged()\
+    msg = \"Wallpaper: \" .. fs.getName(path)\
+  end },\
   { \"Change my password\", function()\
     local pw = ask(\"New password:\", { mask = \"*\" })\
     if not pw then return end\
@@ -755,7 +858,7 @@ end, function() return tostring(settings.get(\"pogos.displayScale\", 0.5)) end }
 local byName = {}\
 for _, a in ipairs(actions) do byName[a[1]] = a end\
 local CATS = {\
-  { \"Appearance and Themes\", { \"Wallpaper\", \"Screen saver\", \"Screen saver wait\", \"Password on resume\" } },\
+  { \"Appearance and Themes\", { \"Wallpaper\", \"Wallpaper picture\", \"Screen saver\", \"Screen saver wait\", \"Password on resume\" } },\
   { \"User Accounts\", { \"Change my password\", \"Change my picture\", \"Add a user\", \"Remove a user\" } },\
   { \"Display and Sound\", { \"Display\", \"Monitor text size\", \"Sounds\" } },\
   { \"System\", { \"Edition\", \"Computer name\", \"PogOS Update\" } },\
@@ -800,7 +903,7 @@ local page = require(\"pog.page\")\
 local ui = pogos.ui\
 local root = term.current()\
 \
-local HOME = [[# Welcome to PogNet Explorer\
+local HELP = [[# Welcome to PogNet Explorer\
 Type an address in the bar above, e.g. www.robf.pognet, a short name like search, market or chat, or words to search PogSearch.\
 \
 # Your computer\
@@ -814,9 +917,27 @@ Lines starting with # are headings. Square brackets then round brackets make a l
 local addr, back, fwd = nil, {}, {}\
 local lines, links, scroll, status, text = {}, {}, 0, \"Done\", \"\"\
 local goHistory = {}\
+-- Favorites and history, per user: { fav = { address, ... }, hist = { newest first } }\
+local DB = pogos.home .. \"/.explorer\"\
+local saved = require(\"pog.db\").load(DB)\
+saved.fav, saved.hist = saved.fav or {}, saved.hist or {}\
+local drop, homeHits -- the open Favorites menu; clickable parts of the start page\
+local TILES = { { \"Search\", \"search\", \"explorer\" }, { \"Sites\", \"sites\", \"network\" }, { \"Market\", \"market\", \"store\" },\
+  { \"PogApps\", \"apps\", \"store\" }, { \"Chat\", \"chat\", \"messenger\" }, { \"Help\", \"about:help\", \"about\" } }\
 \
+local function isFav(a) for i, f in ipairs(saved.fav) do if f == a then return i end end end\
+local function addHistory(a)\
+  if a:match(\"^about:\") then return end\
+  for i = #saved.hist, 1, -1 do if saved.hist[i] == a then table.remove(saved.hist, i) end end\
+  table.insert(saved.hist, 1, a)\
+  saved.hist[31] = nil\
+  require(\"pog.db\").save(DB, saved)\
+end\
+\
+-- Returns the page text, and true when the site served it.\
 local function fetch(address)\
-  if address == \"about:home\" then return HOME end\
+  if address == \"about:help\" then return HELP end\
+  if address == \"about:home\" then return \"\" end\
   local host, path = page.split(address)\
   if not host then return \"# Bad address\\n\" .. address end\
   local ok, e = pogos.net.send(host, { pogweb = \"get\", path = path })\
@@ -832,7 +953,7 @@ local function fetch(address)\
       end\
       if src == host and type(data) == \"table\" and data.pogweb == \"page\" and data.path == path then\
         os.cancelTimer(timer)\
-        if data.status == 200 then return tostring(data.body) end\
+        if data.status == 200 then return tostring(data.body), true end\
         return \"# \" .. tostring(data.status) .. \"\\n\" .. tostring(data.body or address)\
       end\
     end\
@@ -847,6 +968,7 @@ local function bars(loading)\
     fwd = ui.button(root, 4, 1, \"\\16\", #fwd > 0 and colors.black or colors.gray, colors.lightGray),\
     reload = ui.button(root, 7, 1, \"Refresh\", colors.black, colors.lightGray),\
     home = ui.button(root, 16, 1, \"Home\", colors.black, colors.lightGray),\
+    fav = ui.button(root, 22, 1, \"\\3\", addr and isFav(addr) and colors.red or colors.black, drop and colors.white or colors.lightGray),\
   }\
   ui.fill(root, 1, 2, w, 1, colors.lightGray)\
   ui.text(root, 1, 2, \"Address\", colors.gray, colors.lightGray)\
@@ -863,7 +985,8 @@ end\
 \
 local function open(address, remember)\
   if remember and addr then back[#back + 1] = addr fwd = {} end\
-  if address ~= \"about:home\" then -- same rules as pogweb: \"search\" is a registry alias, plain words search PogSearch\
+  drop = nil\
+  if not address:match(\"^about:\") then -- same rules as pogweb: \"search\" is a registry alias, plain words search PogSearch\
     local host, session = page.split(address), pogos.net.session()\
     if not (host and (host:find(\".\", 1, true) or (session and page.alias(session, address)))) then\
       address = require(\"pog.net\").service(\"search\") .. \"/find?q=\" .. page.encode(address)\
@@ -873,16 +996,72 @@ local function open(address, remember)\
   bars(true)\
   local host = page.split(address)\
   local session = host and not host:find(\".\", 1, true) and pogos.net.session()\
-  text = fetch(session and page.alias(session, address) or address)\
+  local fine\
+  text, fine = fetch(session and page.alias(session, address) or address)\
   lines, links = page.layout(text, (root.getSize()) - 1)\
   scroll = 0\
   status = text:match(\"^# %d%d%d\\n\") and \"Error\" or \"Done\"\
+  if fine then addHistory(address) end\
   pogos.setTitle(address .. \" - PogNet Explorer\")\
+end\
+\
+-- The start page: a search box, tiles for favorites and DC services, and recent pages.\
+local function drawHome(w, h)\
+  homeHits = {}\
+  ui.fill(root, 1, 3, w, h - 3, colors.white)\
+  ui.fill(root, 1, 3, w, 1, colors.blue)\
+  ui.text(root, 2, 3, ui.trunc(\"PogNet Explorer  \" .. (pogos.net.name() or \"offline\"), w - 2), colors.white, colors.blue)\
+  ui.fill(root, 2, 5, w - 2, 1, colors.lightGray)\
+  ui.text(root, 3, 5, ui.trunc(\"Search PogNet or type an address\", w - 4), colors.gray, colors.lightGray)\
+  homeHits[#homeHits + 1] = { x = 2, y = 5, w = w - 2, h = 1, search = true }\
+  local tiles = {}\
+  for _, f in ipairs(saved.fav) do tiles[#tiles + 1] = { (f:match(\"^[^/]+\"):gsub(\"%.pognet$\", \"\")), f, \"explorer\", true } end\
+  for _, t in ipairs(TILES) do tiles[#tiles + 1] = t end\
+  local per, x, y = math.max(1, math.floor((w - 1) / 9)), 2, 7\
+  for i, t in ipairs(tiles) do\
+    if y + 2 > h - 1 then break end\
+    local bg = t[4] and colors.yellow or colors.lightBlue\
+    ui.fill(root, x, y, 8, 3, bg)\
+    ui.icon(root, x + 2, y, t[3], bg)\
+    ui.center(root, y + 2, t[1], colors.black, bg, x, 8)\
+    homeHits[#homeHits + 1] = { x = x, y = y, w = 8, h = 3, go = t[2] }\
+    if i % per == 0 then x, y = 2, y + 4 else x = x + 9 end\
+  end\
+  if x ~= 2 then y = y + 4 end\
+  if y < h - 1 and #saved.hist > 0 then\
+    ui.text(root, 2, y, \"Recent\", colors.gray, colors.white)\
+    for i = 1, math.min(#saved.hist, h - 1 - y - 1) do\
+      ui.text(root, 3, y + i, ui.trunc(saved.hist[i], w - 4), colors.blue, colors.white)\
+      homeHits[#homeHits + 1] = { x = 3, y = y + i, w = math.min(#saved.hist[i], w - 4), h = 1, go = saved.hist[i] }\
+    end\
+  end\
+end\
+\
+-- Favorites menu under the heart button: add/remove this page, favorites, then history.\
+local function drawDrop(w, h)\
+  local items = {}\
+  if addr and not addr:match(\"^about:\") then items[1] = { isFav(addr) and \"Remove from Favorites\" or \"Add to Favorites\", toggle = true } end\
+  if #saved.fav + #saved.hist == 0 and not items[1] then items[1] = { \"No favorites or history yet\", head = true } end\
+  for _, f in ipairs(saved.fav) do items[#items + 1] = { \"\\3 \" .. f, go = f } end\
+  if #saved.hist > 0 then items[#items + 1] = { \"History\", head = true } end\
+  for _, a in ipairs(saved.hist) do items[#items + 1] = { \"  \" .. a, go = a } end\
+  local dw = math.min(w - 1, 30)\
+  local dx = math.max(1, math.min(22, w - dw))\
+  drop = {}\
+  for i, it in ipairs(items) do\
+    if i > h - 2 then break end\
+    local bg = it.head and colors.lightGray or colors.white\
+    ui.fill(root, dx, i + 1, dw, 1, bg)\
+    ui.text(root, dx + 1, i + 1, ui.trunc(it[1], dw - 2), it.head and colors.gray or colors.black, bg)\
+    if not it.head then drop[#drop + 1] = { x = dx, y = i + 1, w = dw, h = 1, it = it } end\
+  end\
 end\
 \
 local function draw()\
   local w, h = root.getSize()\
   local b = bars()\
+  if addr == \"about:home\" then drawHome(w, h)\
+  else homeHits = nil\
   for row = 1, h - 3 do\
     local line = lines[scroll + row]\
     local text, fg, bg = {}, {}, {}\
@@ -896,8 +1075,17 @@ local function draw()\
     root.setCursorPos(1, row + 2)\
     root.blit(table.concat(text) .. (\" \"):rep(pad), table.concat(fg) .. (\"f\"):rep(pad), table.concat(bg) .. lb:rep(pad))\
   end\
+  local rows = h - 3\
+  if #lines > rows then -- scroll bar in the last column, which page.layout leaves free\
+    local th = math.max(1, math.floor(rows * rows / #lines))\
+    local ty = math.floor((rows - th) * scroll / (#lines - rows) + 0.5)\
+    ui.fill(root, w, 3, 1, rows, colors.lightGray)\
+    ui.fill(root, w, 3 + ty, 1, th, colors.gray)\
+  end\
+  end\
   ui.fill(root, 1, h, w, 1, colors.lightGray)\
   ui.text(root, 2, h, ui.trunc(status, w - 12), colors.black, colors.lightGray)\
+  if drop then drawDrop(w, h) end\
   ui.text(root, w - 8, h, pogos.net.online() and \"\\7 PogNet\" or \"\\7 Offline\", pogos.net.online() and colors.green or colors.red, colors.lightGray)\
   return b\
 end\
@@ -946,8 +1134,30 @@ while true do\
   local b = draw()\
   local w, h = root.getSize()\
   local ev, a, x, y = os.pullEvent()\
-  if ev == \"mouse_click\" then\
-    if ui.hit(b.back, x, y) and #back > 0 then fwd[#fwd + 1] = addr open(table.remove(back))\
+  local rows = h - 3\
+  if ev == \"mouse_click\" and drop then\
+    local hit\
+    for _, r in ipairs(drop) do if ui.hit(r, x, y) then hit = r.it end end\
+    drop = nil\
+    if hit and hit.toggle and addr then\
+      local i = isFav(addr)\
+      if i then table.remove(saved.fav, i) status = \"Removed from Favorites\" else saved.fav[#saved.fav + 1] = addr status = \"Added to Favorites\" end\
+      require(\"pog.db\").save(DB, saved)\
+    elseif hit and hit.go then open(hit.go, true) end\
+  elseif (ev == \"mouse_click\" or ev == \"mouse_drag\") and x == w and y > 2 and y < h and #lines > rows and not homeHits then\
+    scroll = clamp(math.floor((y - 3) / math.max(1, rows - 1) * (#lines - rows) + 0.5))\
+  elseif ev == \"mouse_click\" and homeHits and y > 2 and y < h then\
+    for _, r in ipairs(homeHits) do\
+      if ui.hit(r, x, y) then\
+        if r.go then open(r.go, true) break end\
+        local to = ui.input(root, 3, 5, w - 4, { bg = colors.lightGray, history = goHistory })\
+        if to and to ~= \"\" then goHistory[#goHistory + 1] = to open(to, true) end\
+        break\
+      end\
+    end\
+  elseif ev == \"mouse_click\" then\
+    if ui.hit(b.fav, x, y) then drop = true\
+    elseif ui.hit(b.back, x, y) and #back > 0 then fwd[#fwd + 1] = addr open(table.remove(back))\
     elseif ui.hit(b.fwd, x, y) and #fwd > 0 then back[#back + 1] = addr open(table.remove(fwd))\
     elseif ui.hit(b.reload, x, y) then open(addr)\
     elseif ui.hit(b.home, x, y) then open(settings.get(\"pogos.homepage\", \"about:home\"), true)\
@@ -1047,6 +1257,7 @@ local function open(e)\
   local ext = e.name:match(\"%.(%w+)$\")\
   if ext == \"lua\" then pogos.exec(\"/\" .. e.path)\
   elseif ext == \"nfp\" then pogos.run(\"paint\", \"/\" .. e.path)\
+  elseif ext == \"dfpwm\" then pogos.run(\"media\", \"/\" .. e.path)\
   else pogos.run(\"notepad\", \"/\" .. e.path) end\
 end\
 \
@@ -1139,6 +1350,8 @@ local e2e = require(\"pog.e2e\")\
 local ui = pogos.ui\
 local root = term.current()\
 local MAIL = net.service(\"mail\")\
+local DOCS = pogos.home .. \"/Documents\"\
+local ATTACH_MAX = 12 * 1024 -- the sealed mail must stay small for the mail server\
 \
 local mail, sel, view, msg = {}, nil, \"list\", nil -- view: \"list\" or a read mail\
 local seen = settings.get(\"pogos.mailSeen\", 0) -- highest id already announced\
@@ -1207,19 +1420,26 @@ local function drawList()\
   bottom()\
 end\
 \
+local saveBtn\
 local function drawRead(m)\
   local w, h = root.getSize()\
   toolbar({ { \"\\17 Inbox\", \"inbox\" }, { \"Reply\", \"reply\" }, { \"Delete\", \"delete\" } })\
-  ui.fill(root, 1, 2, w, 2, colors.lightBlue)\
+  local f, top = m.file, m.file and 5 or 4\
+  ui.fill(root, 1, 2, w, top - 2, colors.lightBlue)\
   ui.text(root, 2, 2, ui.trunc(\"From: \" .. m.from .. (m.secure and \"  \\4 encrypted\" or \"\"), w - 2), colors.black, colors.lightBlue)\
   ui.text(root, 2, 3, ui.trunc(\"Subject: \" .. m.subject, w - 2), colors.black, colors.lightBlue)\
-  ui.fill(root, 1, 4, w, h - 4, colors.white)\
+  saveBtn = nil\
+  if f then\
+    saveBtn = ui.button(root, w - 5, 4, \"Save\", colors.white, colors.green)\
+    ui.text(root, 2, 4, ui.trunc((\"\\15 %s (%d B)\"):format(f.name, #f.data), w - 9), colors.black, colors.lightBlue)\
+  end\
+  ui.fill(root, 1, top, w, h - top, colors.white)\
   local lines = {}\
   for para in (m.body .. \"\\n\"):gmatch(\"(.-)\\n\") do\
     for _, l in ipairs(ui.wrap(para, w - 2)) do lines[#lines + 1] = l end\
     if para == \"\" then lines[#lines + 1] = \"\" end\
   end\
-  for i = 1, h - 4 do if lines[i + scroll] then ui.text(root, 2, 3 + i, lines[i + scroll], colors.black, colors.white) end end\
+  for i = 1, h - top do if lines[i + scroll] then ui.text(root, 2, top - 1 + i, lines[i + scroll], colors.black, colors.white) end end\
   bottom()\
 end\
 \
@@ -1232,7 +1452,10 @@ local function open(m)\
     local from, data = e2e.open(x.env)\
     if not from then status(\"Can't decrypt: this computer has a different pog.e2e key\") return end\
     if from ~= x.from then status(\"WARNING: sealed by \" .. from .. \" but sent from \" .. x.from) end\
-    return { id = x.id, from = x.from, subject = tostring(data.subject), body = tostring(data.body), secure = true }\
+    -- shortcut: one attachment per mail, enough for a note or a program; a list if people ask for more\
+    local f = type(data.files) == \"table\" and data.files[1]\
+    f = type(f) == \"table\" and type(f.name) == \"string\" and type(f.data) == \"string\" and f.name:match(\"^[^/\\\\:*?\\\"<>|]+$\") and not f.name:find(\"..\", 1, true) and f or nil\
+    return { id = x.id, from = x.from, subject = tostring(data.subject), body = tostring(data.body), secure = true, file = f }\
   end\
   return { id = x.id, from = x.from, subject = tostring(x.subject), body = tostring(x.body) }\
 end\
@@ -1244,6 +1467,7 @@ local function compose(to, subject)\
   ui.text(root, 2, 1, \"New message\", colors.white, colors.blue)\
   ui.text(root, 2, 3, \"To:\", colors.gray, colors.white)\
   ui.text(root, 2, 4, \"Subject:\", colors.gray, colors.white)\
+  ui.text(root, 2, 5, \"Attach:\", colors.gray, colors.white)\
   ui.fill(root, 1, h, w, 1, colors.lightGray)\
   ui.text(root, 2, h, \"Empty line sends. Empty To cancels.\", colors.black, colors.lightGray)\
   to = ui.input(root, 11, 3, w - 12, { default = to or \"\", bg = colors.lightGray })\
@@ -1251,6 +1475,17 @@ local function compose(to, subject)\
   if not net.account(to) then return status(\"Bad address: \" .. to) end\
   subject = ui.input(root, 11, 4, w - 12, { default = subject or \"\", bg = colors.lightGray })\
   if not subject then return end\
+  local attach = ui.input(root, 11, 5, w - 12, { bg = colors.lightGray })\
+  if not attach then return end\
+  local file\
+  if attach ~= \"\" then\
+    local p = attach:find(\"/\", 1, true) and attach or DOCS .. \"/\" .. attach\
+    local f = not fs.isDir(p) and fs.open(p, \"rb\")\
+    if not f then return status(\"No such file: \" .. attach) end\
+    file = { name = fs.getName(p), data = f.readAll() or \"\" }\
+    f.close()\
+    if #file.data > ATTACH_MAX then return status(\"Attachments can be up to \" .. ATTACH_MAX / 1024 .. \" KB\") end\
+  end\
   local lines = {}\
   for y = 6, h - 1 do\
     local l = ui.input(root, 2, y, w - 2, { bg = colors.white })\
@@ -1259,10 +1494,11 @@ local function compose(to, subject)\
   end\
   status(\"Sending...\")\
   bottom()\
-  local data = { subject = subject, body = table.concat(lines, \"\\n\") }\
+  local data = { subject = subject, body = table.concat(lines, \"\\n\"), files = file and { file } or nil }\
   local s = pogos.net.session()\
   local env, why\
   if s then env, why = e2e.seal(s, to, data) end\
+  if file and not env then return status(\"Not sent: attachments go encrypted only (\" .. tostring(why) .. \")\") end\
   local req = { op = \"send\", to = to, env = env }\
   if not env then req.subject, req.body = data.subject, data.body end\
   local r, err = call(req)\
@@ -1311,6 +1547,11 @@ while true do\
     local hit\
     for _, b in ipairs(buttons) do if ui.hit(b, x, y) then hit = b.action end end\
     if hit then act(hit)\
+    elseif view ~= \"list\" and saveBtn and ui.hit(saveBtn, x, y) then\
+      local path, n = DOCS .. \"/\" .. view.file.name, 1\
+      while fs.exists(path) do n = n + 1 path = DOCS .. \"/\" .. view.file.name .. \".\" .. n end -- never overwrite a local file\
+      local f = fs.open(path, \"wb\")\
+      if f then f.write(view.file.data) f.close() status(\"Saved to ~/Documents/\" .. fs.getName(path)) else status(\"Can't write \" .. path) end\
     elseif view == \"list\" and y >= 3 and y < h then\
       local i = y - 2 + scroll\
       local dbl = lastClick.i == i and os.clock() - lastClick.t < 0.5\
@@ -1331,6 +1572,122 @@ while true do\
     elseif a == keys.down then scroll = scroll + 1\
     elseif a == keys.up then scroll = math.max(0, scroll - 1) end\
   elseif ev == \"mouse_scroll\" then scroll = math.max(0, scroll + a)\
+  end\
+end\
+",
+["pogos/apps/media.lua"] = "-- Media Player: music discs in disk drives, and .dfpwm sound files (from Documents) through a speaker.\
+--   media.lua [drive side | file path]\
+local dfpwm = require(\"cc.audio.dfpwm\")\
+local ui = pogos.ui\
+local root = term.current()\
+local DOCS = pogos.home .. \"/Documents\"\
+local arg = ...\
+\
+local items, sel, top, msg = {}, nil, 0, nil\
+local playing -- { side } for a disc; { path, f, dec, sp, buf } for a file\
+\
+local function scan()\
+  items = {}\
+  for _, side in ipairs(peripheral.getNames()) do\
+    if peripheral.getType(side) == \"drive\" and disk.hasAudio(side) then\
+      items[#items + 1] = { side = side, name = tostring(disk.getAudioTitle(side) or \"Music disc\") .. \" (\" .. side .. \")\" }\
+    end\
+  end\
+  for _, n in ipairs(fs.isDir(DOCS) and fs.list(DOCS) or {}) do\
+    if n:match(\"%.dfpwm$\") then items[#items + 1] = { path = DOCS .. \"/\" .. n, name = n } end\
+  end\
+  if arg and fs.exists(arg) and not fs.isDir(arg) then\
+    local dup = false\
+    for _, it in ipairs(items) do if it.path == arg then dup = true end end\
+    if not dup then items[#items + 1] = { path = arg, name = fs.getName(arg) } end\
+  end\
+end\
+\
+local function stop()\
+  if not playing then return end\
+  if playing.side then disk.stopAudio(playing.side)\
+  else playing.f.close() playing.sp.stop() end\
+  playing = nil\
+end\
+\
+-- Keep the speaker's buffer full: called on start and on each speaker_audio_empty.\
+local function pump()\
+  while playing and playing.f do\
+    if not playing.buf then\
+      local chunk = playing.f.read(16 * 1024)\
+      if not chunk then local n = playing.name stop() msg = \"Finished \" .. n return end\
+      playing.buf = playing.dec(chunk)\
+    end\
+    if not playing.sp.playAudio(playing.buf) then return end\
+    playing.buf = nil\
+  end\
+end\
+\
+local function play(it)\
+  stop()\
+  if it.side then\
+    disk.playAudio(it.side)\
+    playing = { side = it.side, name = it.name }\
+  else\
+    local sp = peripheral.find(\"speaker\")\
+    if not sp then msg = \"Attach a speaker to play sound files\" return end\
+    local f = fs.open(it.path, \"rb\")\
+    if not f then msg = \"Can't open \" .. it.name return end\
+    playing = { path = it.path, name = it.name, f = f, dec = dfpwm.make_decoder(), sp = sp }\
+    pump()\
+  end\
+  if playing then msg = nil end\
+end\
+\
+scan()\
+for _, it in ipairs(items) do\
+  if arg and (it.side == arg or it.path == arg) then sel = it.name play(it) end\
+end\
+if not msg and #items == 0 then msg = \"Insert a music disc, or put .dfpwm files in My Documents\" end\
+\
+while true do\
+  local w, h = root.getSize()\
+  local rows = h - 4\
+  ui.fill(root, 1, 1, w, h, colors.black)\
+  ui.fill(root, 1, 1, w, 1, colors.blue)\
+  ui.text(root, 2, 1, \"Media Player\", colors.white, colors.blue)\
+  for i = 1, rows do\
+    local it = items[top + i]\
+    if not it then break end\
+    local on = it.name == sel\
+    local bg = on and colors.cyan or colors.black\
+    ui.fill(root, 1, i + 1, w, 1, bg)\
+    ui.text(root, 2, i + 1, ui.trunc((it.side and \"\\14 \" or \"\\15 \") .. it.name, w - 2), playing and playing.name == it.name and colors.lime or colors.white, bg)\
+  end\
+  ui.fill(root, 1, h - 2, w, 1, colors.gray)\
+  ui.text(root, 2, h - 2, ui.trunc(playing and \"\\16 \" .. playing.name or \"Stopped\", w - 2), playing and colors.lime or colors.lightGray, colors.gray)\
+  ui.fill(root, 1, h - 1, w, 1, colors.gray)\
+  local b = {}\
+  b.play = ui.button(root, 2, h - 1, \"Play\", colors.white, colors.green)\
+  b.stop = ui.button(root, 9, h - 1, \"Stop\", colors.white, colors.red)\
+  b.eject = ui.button(root, 16, h - 1, \"Eject\", colors.black, colors.lightGray)\
+  ui.fill(root, 1, h, w, 1, colors.lightGray)\
+  ui.text(root, 1, h, ui.trunc(msg or sel or \"Pick something to play\", w), colors.black, colors.lightGray)\
+\
+  local ev, a, x, y = os.pullEvent()\
+  local it\
+  for _, i in ipairs(items) do if i.name == sel then it = i end end\
+  if ev == \"speaker_audio_empty\" then pump()\
+  elseif ev == \"disk\" or ev == \"disk_eject\" or ev == \"peripheral\" or ev == \"peripheral_detach\" then\
+    if ev == \"disk_eject\" and playing and playing.side == a then playing = nil end\
+    scan()\
+  elseif ev == \"mouse_click\" then\
+    if ui.hit(b.play, x, y) then if it then play(it) else msg = \"Pick something to play\" end\
+    elseif ui.hit(b.stop, x, y) then stop()\
+    elseif ui.hit(b.eject, x, y) then\
+      if it and it.side then if playing and playing.side == it.side then stop() end disk.eject(it.side) sel = nil\
+      else msg = \"Pick a disc to eject\" end\
+    elseif y >= 2 and y <= rows + 1 and items[top + y - 1] then\
+      local was = sel\
+      sel, msg = items[top + y - 1].name, nil\
+      if was == sel then play(items[top + y - 1]) end -- second click plays\
+    end\
+  elseif ev == \"mouse_scroll\" then top = math.max(0, math.min(top + a, #items - rows))\
   end\
 end\
 ",
@@ -1564,6 +1921,173 @@ while true do\
   end\
 end\
 ",
+["pogos/apps/notepad.lua"] = "-- Notepad: a plain text editor. notepad.lua [file]. File menu, Ctrl+S save, Ctrl+O open, Ctrl+P print.\
+local ui = pogos.ui\
+local root = term.current()\
+\
+local path = ... -- nil: Untitled\
+local lines, cx, cy, sx, sy = { \"\" }, 1, 1, 0, 0 -- cursor (1-based, in the text) and scroll\
+local changed, msg, menu, held = false, nil, nil, {}\
+local MENU = { { \"New\", \"new\" }, { \"Open...\", \"open\" }, { \"Save\", \"save\" }, { \"Save As...\", \"saveas\" }, { \"Print\", \"print\" } }\
+\
+local function name() return path and fs.getName(path) or \"Untitled\" end\
+local function title() pogos.setTitle((changed and \"*\" or \"\") .. name() .. \" - Notepad\") end\
+\
+local function load(p)\
+  lines, cx, cy, sx, sy, changed = {}, 1, 1, 0, 0, false\
+  local f = p and fs.exists(p) and not fs.isDir(p) and fs.open(p, \"r\")\
+  if f then\
+    local text = f.readAll() or \"\"\
+    f.close()\
+    for l in (text .. \"\\n\"):gmatch(\"(.-)\\r?\\n\") do lines[#lines + 1] = (l:gsub(\"\\t\", \"  \")) end\
+    if #lines > 1 and lines[#lines] == \"\" and text:sub(-1) == \"\\n\" then lines[#lines] = nil end\
+  end\
+  if #lines == 0 then lines[1] = \"\" end\
+  path = p\
+  title()\
+end\
+\
+-- Ask on the status bar; nil if left empty.\
+local function ask(prompt, default)\
+  local w, h = root.getSize()\
+  ui.fill(root, 1, h, w, 1, colors.lightGray)\
+  ui.text(root, 1, h, prompt, colors.black, colors.lightGray)\
+  local r = ui.input(root, #prompt + 2, h, w - #prompt - 1, { default = default })\
+  return r ~= \"\" and r or nil\
+end\
+\
+local function save(as)\
+  local p = path\
+  if as or not p then p = ask(\"Save as:\", p or pogos.home .. \"/Documents/\") end\
+  if not p then return false end\
+  if fs.isDir(p) then msg = p .. \" is a folder\" return false end\
+  if fs.isReadOnly(p) then msg = \"Can't save: \" .. p .. \" is read-only\" return false end\
+  local f = fs.open(p, \"w\")\
+  if not f then msg = \"Can't save \" .. p return false end\
+  f.write(table.concat(lines, \"\\n\") .. \"\\n\")\
+  f.close()\
+  path, changed, msg = p, false, \"Saved \" .. p\
+  title()\
+  return true\
+end\
+\
+-- Wrap to the printer's 25x21 page and print each page. Paper and ink are checked per page.\
+local function print_()\
+  local pr = peripheral.find(\"printer\")\
+  if not pr then msg = \"No printer: attach one next to this computer\" return end\
+  local pw, ph = pr.getPageSize()\
+  local out = {}\
+  for _, l in ipairs(lines) do for _, part in ipairs(ui.wrap(l, pw)) do out[#out + 1] = part end end\
+  local pages = math.ceil(#out / ph)\
+  for pg = 1, pages do\
+    if not pr.newPage() then msg = (\"Printed %d of %d page(s): the printer needs paper and ink\"):format(pg - 1, pages) return end\
+    pr.setPageTitle(pages > 1 and (\"%s (%d/%d)\"):format(name(), pg, pages) or name())\
+    for i = 1, ph do\
+      local l = out[(pg - 1) * ph + i]\
+      if not l then break end\
+      pr.setCursorPos(1, i)\
+      pr.write(l)\
+    end\
+    if not pr.endPage() then msg = \"The printer's out tray is full: take the pages out\" return end\
+  end\
+  msg = (\"Printed %d page(s)\"):format(pages)\
+end\
+\
+local function doMenu(a)\
+  menu = nil\
+  if a == \"new\" then load(nil)\
+  elseif a == \"open\" then local p = ask(\"Open:\", path or pogos.home .. \"/Documents/\") if p then if fs.exists(p) and not fs.isDir(p) then load(p) else msg = \"No such file: \" .. p end end\
+  elseif a == \"save\" then save(false)\
+  elseif a == \"saveas\" then save(true)\
+  elseif a == \"print\" then print_() end\
+end\
+\
+local function edited() if not changed then changed = true title() end end\
+\
+load(path)\
+while true do\
+  local w, h = root.getSize()\
+  local tw, th = w, h - 2 -- text area: rows 2..h-1\
+  -- keep the cursor on screen\
+  if cy - sy < 1 then sy = cy - 1 elseif cy - sy > th then sy = cy - th end\
+  if cx - sx < 1 then sx = cx - 1 elseif cx - sx > tw then sx = cx - tw end\
+  ui.fill(root, 1, 1, w, 1, colors.lightGray)\
+  ui.text(root, 1, 1, \" File \", colors.black, menu and colors.white or colors.lightGray)\
+  for i = 1, th do\
+    local l = lines[sy + i]\
+    ui.fill(root, 1, i + 1, w, 1, colors.white)\
+    if l then ui.text(root, 1, i + 1, l:sub(sx + 1, sx + tw), colors.black, colors.white) end\
+  end\
+  ui.fill(root, 1, h, w, 1, colors.lightGray)\
+  local pos = (\"Ln %d, Col %d\"):format(cy, cx)\
+  ui.text(root, 1, h, ui.trunc(msg or name(), w - #pos - 2), colors.black, colors.lightGray)\
+  ui.text(root, w - #pos, h, pos, colors.gray, colors.lightGray)\
+  local mrects = {}\
+  if menu then\
+    for i, m in ipairs(MENU) do\
+      ui.text(root, 1, i + 1, (\" \" .. m[1] .. (\" \"):rep(12 - #m[1])), colors.black, colors.lightGray)\
+      mrects[i] = { x = 1, y = i + 1, w = 13, h = 1 }\
+    end\
+    root.setCursorBlink(false)\
+  else\
+    root.setCursorPos(cx - sx, cy - sy + 1)\
+    root.setTextColour(colors.black)\
+    root.setCursorBlink(true)\
+  end\
+\
+  local ev, a, x, y = os.pullEvent()\
+  local line = lines[cy]\
+  local ctrl = held[keys.leftCtrl] or held[keys.rightCtrl]\
+  if ev == \"key\" then held[a] = true\
+  elseif ev == \"key_up\" then held[a] = nil end\
+  if ev == \"mouse_click\" then\
+    msg = nil\
+    if menu then\
+      local hit\
+      for i, r in ipairs(mrects) do if ui.hit(r, x, y) then hit = MENU[i][2] end end\
+      if hit then doMenu(hit) else menu = nil end\
+    elseif y == 1 and x <= 6 then menu = true\
+    elseif y >= 2 and y <= th + 1 then\
+      cy = math.min(#lines, sy + y - 1)\
+      cx = math.min(#lines[cy] + 1, sx + x)\
+    end\
+  elseif ev == \"mouse_scroll\" then sy = math.max(0, math.min(sy + a, #lines - th)) cy = math.max(sy + 1, math.min(cy, sy + th)) cx = math.min(cx, #lines[cy] + 1)\
+  elseif ev == \"char\" and not ctrl and not menu then\
+    lines[cy] = line:sub(1, cx - 1) .. a .. line:sub(cx) cx = cx + 1 edited()\
+  elseif ev == \"paste\" and not menu then\
+    lines[cy] = line:sub(1, cx - 1) .. a .. line:sub(cx) cx = cx + #a edited()\
+  elseif ev == \"key\" then\
+    msg = nil\
+    if menu then if a == keys.escape then menu = nil end\
+    elseif ctrl and a == keys.s then save(false)\
+    elseif ctrl and a == keys.o then doMenu(\"open\")\
+    elseif ctrl and a == keys.p then print_()\
+    elseif ctrl and a == keys.n then load(nil)\
+    elseif a == keys.enter or a == keys.numPadEnter then\
+      local indent = line:match(\"^ *\")\
+      table.insert(lines, cy + 1, indent .. line:sub(cx))\
+      lines[cy] = line:sub(1, cx - 1)\
+      cy, cx = cy + 1, #indent + 1\
+      edited()\
+    elseif a == keys.backspace then\
+      if cx > 1 then lines[cy] = line:sub(1, cx - 2) .. line:sub(cx) cx = cx - 1 edited()\
+      elseif cy > 1 then cx = #lines[cy - 1] + 1 lines[cy - 1] = lines[cy - 1] .. line table.remove(lines, cy) cy = cy - 1 edited() end\
+    elseif a == keys.delete then\
+      if cx <= #line then lines[cy] = line:sub(1, cx - 1) .. line:sub(cx + 1) edited()\
+      elseif cy < #lines then lines[cy] = line .. lines[cy + 1] table.remove(lines, cy + 1) edited() end\
+    elseif a == keys.tab then lines[cy] = line:sub(1, cx - 1) .. \"  \" .. line:sub(cx) cx = cx + 2 edited()\
+    elseif a == keys.left then if cx > 1 then cx = cx - 1 elseif cy > 1 then cy = cy - 1 cx = #lines[cy] + 1 end\
+    elseif a == keys.right then if cx <= #line then cx = cx + 1 elseif cy < #lines then cy, cx = cy + 1, 1 end\
+    elseif a == keys.up then if cy > 1 then cy = cy - 1 cx = math.min(cx, #lines[cy] + 1) end\
+    elseif a == keys.down then if cy < #lines then cy = cy + 1 cx = math.min(cx, #lines[cy] + 1) end\
+    elseif a == keys.home then cx = 1\
+    elseif a == keys[\"end\"] then cx = #line + 1\
+    elseif a == keys.pageUp then cy = math.max(1, cy - th) cx = math.min(cx, #lines[cy] + 1)\
+    elseif a == keys.pageDown then cy = math.min(#lines, cy + th) cx = math.min(cx, #lines[cy] + 1)\
+    end\
+  end\
+end\
+",
 ["pogos/apps/server.lua"] = "-- Server Manager: host a pognet website from /srv/www. netd does the serving, or\
 -- Publish copies it to the datacenter (sites.dc.pognet, via pogsite) so it stays up when this computer is off.\
 package.path = \"/?.lua;\" .. package.path\
@@ -1723,8 +2247,9 @@ while true do\
   else\
     ui.text(root, 2, h - 2, ui.trunc(\"Pick an app\", w - 2), colors.gray, colors.lightGray)\
   end\
-  ui.text(root, 1, h - 1, ui.trunc(msg, w), colors.gray, colors.white)\
-  if #ui.wrap(msg, w) > 1 then ui.text(root, 1, h, ui.trunc(ui.wrap(msg, w)[2], w), colors.gray, colors.white) end\
+  local lines = ui.wrap(msg, w)\
+  ui.text(root, 1, h - 1, ui.trunc(lines[1] or \"\", w), colors.gray, colors.white)\
+  if lines[2] then ui.text(root, 1, h, ui.trunc(lines[2], w), colors.gray, colors.white) end\
 \
   local ev, a, x, y = os.pullEvent()\
   local job\
@@ -1744,6 +2269,60 @@ while true do\
   end\
 end\
 ",
+["pogos/apps/taskmgr.lua"] = "-- Task Manager (Ctrl+Alt+Del): the windows and background tasks PogOS is running. End a stuck app, or switch to one.\
+local ui = pogos.ui\
+local root = term.current()\
+if not pogos.tasks then return print(\"Task Manager needs the PogOS desktop.\") end\
+\
+local sel, msg, top = nil, nil, 0\
+local tick = os.startTimer(1)\
+\
+while true do\
+  local w, h = root.getSize()\
+  local list = pogos.tasks()\
+  local rows = h - 5\
+  ui.fill(root, 1, 1, w, h, colors.white)\
+  ui.fill(root, 1, 1, w, 1, colors.lightGray)\
+  ui.text(root, 2, 1, \"Task\", colors.black, colors.lightGray)\
+  ui.text(root, w - 11, 1, \"Status\", colors.black, colors.lightGray)\
+  local apps = 0\
+  for _, t in ipairs(list) do if not t.bg then apps = apps + 1 end end\
+  for i = 1, rows do\
+    local t = list[top + i]\
+    if not t then break end\
+    local on = t.id == sel\
+    local bg = on and colors.cyan or colors.white\
+    local status = t.bg and \"Background\" or t.min and \"Minimized\" or \"Running\"\
+    ui.fill(root, 1, i + 1, w, 1, bg)\
+    ui.text(root, 2, i + 1, ui.trunc(t.title or \"?\", w - 14), on and colors.white or t.bg and colors.gray or colors.black, bg)\
+    ui.text(root, w - 11, i + 1, status, on and colors.white or colors.gray, bg)\
+  end\
+  local b = {}\
+  ui.fill(root, 1, h - 2, w, 1, colors.lightGray)\
+  b.endt = ui.button(root, 2, h - 2, \"End Task\", colors.black, colors.white)\
+  b.switch = ui.button(root, 13, h - 2, \"Switch To\", colors.black, colors.white)\
+  local free = fs.getFreeSpace(\"/\")\
+  ui.text(root, 2, h - 1, ui.trunc((\"Apps: %d  Tasks: %d  Free disk: %d KB\"):format(apps, #list, math.floor(free / 1024)), w - 2), colors.gray, colors.white)\
+  ui.fill(root, 1, h, w, 1, colors.lightGray)\
+  ui.text(root, 1, h, ui.trunc(msg or \"Pick a task\", w), colors.black, colors.lightGray)\
+\
+  local ev, a, x, y = os.pullEvent()\
+  if ev == \"timer\" and a == tick then tick = os.startTimer(1)\
+  elseif ev == \"mouse_click\" then\
+    local t\
+    for _, q in ipairs(list) do if q.id == sel then t = q end end\
+    if ui.hit(b.endt, x, y) then\
+      if not t then msg = \"Pick a task first\"\
+      elseif t.bg then msg = \"PogOS needs background tasks to run\"\
+      else pogos.endTask(t.id) msg, sel = \"Ended \" .. t.title, nil end\
+    elseif ui.hit(b.switch, x, y) then\
+      if t and pogos.switchTo(t.id) then msg = nil else msg = \"Pick an app first\" end\
+    elseif y >= 2 and y <= rows + 1 and list[top + y - 1] then sel, msg = list[top + y - 1].id, nil\
+    end\
+  elseif ev == \"mouse_scroll\" then top = math.max(0, math.min(top + a, #list - rows))\
+  end\
+end\
+",
 ["pogos/apps/update.lua"] = "-- PogOS Update: check an update server on pognet, download updates, restart to install. Automatic update settings.\
 -- With a source argument (pogos-setup.lua run inside PogOS), it installs that setup's build the same way instead.\
 package.path = \"/?.lua;\" .. package.path\
@@ -1754,12 +2333,12 @@ local root = term.current()\
 \
 local MODES = { auto = \"Automatic\", notify = \"Notify only\", off = \"Off\" }\
 local ORDER = { auto = \"notify\", notify = \"off\", off = \"auto\" }\
-local todo, theirs, got, msg, src\
+local todo, theirs, got, msg, src, repair\
 \
 local function server() return settings.get(\"pogos.updateServer\", \"update.dc.pognet\") end\
 \
-local function check()\
-  todo, theirs, got = nil, nil, nil\
+local function check(fix)\
+  todo, theirs, got, repair = nil, nil, nil, fix\
   local a, b, c\
   if bundle then src = bundle\
   else\
@@ -1768,7 +2347,7 @@ local function check()\
     msg = \"Checking \" .. server() .. \"...\"\
     src, b = update.server(s, server())\
   end\
-  if src then a, b, c = update.check(src) end\
+  if src then a, b, c = update.check(src, fix) end\
   if not a then msg = \"Can't check: \" .. tostring(b) return end\
   todo, theirs, got, msg = a, b, c, nil\
 end\
@@ -1790,18 +2369,21 @@ local function draw()\
     line, col = \"Updates are ready. Restart to install them.\", colors.green\
     buttons[#buttons + 1] = { ui.button(root, 14, h - 1, \"Restart now\", colors.white, colors.green), \"restart\" }\
   elseif not line and todo then\
-    if #todo == 0 then line, col = \"PogOS is up to date.\", colors.green\
+    if #todo == 0 then line, col = repair and \"Every PogOS file is intact and up to date.\" or \"PogOS is up to date.\", colors.green\
     else\
-      line = (\"%d update(s) available (build %s)\"):format(#todo, theirs.build)\
+      line = (repair and \"%d file(s) to repair or update (build %s)\" or \"%d update(s) available (build %s)\"):format(#todo, theirs.build)\
       buttons[#buttons + 1] = { ui.button(root, 14, h - 1, bundle and \"Install\" or \"Download\", colors.white, colors.green), \"download\" }\
     end\
   end\
   for i, l in ipairs(ui.wrap(line or \"Not checked yet.\", w - 3)) do\
     if i <= 3 then ui.text(root, 2, 6 + i, l, col, colors.white) end\
   end\
+  local ux = 2\
   if update.canUndo() and not update.staged() then\
-    buttons[#buttons + 1] = { ui.button(root, 2, n and h - 3 or h - 2, \"Undo last update\", colors.black, colors.lightGray), \"undo\" }\
+    local b = ui.button(root, 2, n and h - 3 or h - 2, n and \"Undo\" or \"Undo last update\", colors.black, colors.lightGray)\
+    buttons[#buttons + 1], ux = { b, \"undo\" }, b.x + b.w + 1\
   end\
+  if not update.staged() then buttons[#buttons + 1] = { ui.button(root, ux, n and h - 3 or h - 2, \"Repair\", colors.black, colors.lightGray), \"repair\" } end\
   ui.text(root, 2, n and h - 4 or h - 3, n and \"Updates:\" or \"Automatic updates:\", colors.gray, colors.white)\
   local mode = settings.get(\"pogos.autoUpdate\", \"auto\")\
   buttons[#buttons + 1] = { ui.button(root, n and 11 or 21, n and h - 4 or h - 3, MODES[mode] or mode, colors.black, colors.lightGray), \"mode\" }\
@@ -1830,6 +2412,7 @@ while true do\
       if ui.hit(b[1], x, y) then\
         local a = b[2]\
         if a == \"check\" then msg = \"Checking...\" draw() check()\
+        elseif a == \"repair\" then msg = \"Checking every PogOS file...\" draw() check(true)\
         elseif a == \"download\" then download()\
         elseif a == \"restart\" then os.reboot()\
         elseif a == \"undo\" then\
@@ -1848,6 +2431,68 @@ while true do\
     end\
   end\
 end\
+",
+["pogos/backup.lua"] = "-- Back up My Documents to PogFiles (files.dc.pognet), encrypted on this computer first.\
+-- Only files changed since the last backup are sent. Files deleted here stay in PogFiles.\
+-- shortcut: top-level files only (PogFiles has no folders); names PogFiles refuses are skipped.\
+local rpc, box, sha = require(\"pog.rpc\"), require(\"pog.box\"), require(\"pog.sha256\")\
+local net = require(\"pog.net\")\
+\
+local M = { MAX = 8 * 1024 }\
+\
+-- The key files are sealed with: from this computer's pog.e2e key (made on first use).\
+function M.key() return sha.hmac(require(\"pog.e2e\").key(true), \"files\") end\
+\
+function M.okName(n) return #n <= 64 and n:match(\"^[%w%-_%.]+$\") ~= nil end\
+\
+local function stateFile(home) return home .. \"/.pogfiles-backup\" end\
+\
+-- Returns sent, skipped (names), or nil, reason. progress(name) before each upload.\
+function M.run(s, home, progress)\
+  local docs, path = home .. \"/Documents\", stateFile(home)\
+  local state = require(\"pog.db\").load(path)\
+  local key, sent, skipped = nil, 0, {}\
+  for _, n in ipairs(fs.isDir(docs) and fs.list(docs) or {}) do\
+    local p = docs .. \"/\" .. n\
+    if not fs.isDir(p) then\
+      if not M.okName(n) or fs.getSize(p) > M.MAX then skipped[#skipped + 1] = n\
+      else\
+        os.queueEvent(\"pogos_yield\") os.pullEvent(\"pogos_yield\") -- hashing and sealing many files takes a while\
+        local f = fs.open(p, \"rb\")\
+        local data = f.readAll() or \"\"\
+        f.close()\
+        local h = sha.digest(data)\
+        if state[n] ~= h then\
+          if progress then progress(n) end\
+          key = key or M.key()\
+          local r, err = rpc.call(s, net.service(\"files\"), { op = \"put\", name = n, data = box.seal(key, data) }, 10)\
+          if not r then require(\"pog.db\").save(path, state) return nil, n .. \": \" .. tostring(err) end\
+          state[n], sent = h, sent + 1\
+        end\
+      end\
+    end\
+  end\
+  require(\"pog.db\").save(path, state)\
+  settings.set(\"pogos.backupLast\", os.epoch(\"utc\")) settings.save()\
+  return sent, skipped\
+end\
+\
+-- Under PogOS, when pogos.backup is on: soon after logon, then every 15 minutes.\
+function M.background(notify)\
+  sleep(90)\
+  local warned\
+  while true do\
+    local s = settings.get(\"pogos.backup\", false) and pogos.net.session()\
+    if s then\
+      local ok, err = M.run(s, pogos.home)\
+      if not ok and err ~= warned then notify(\"Backup didn't finish\", tostring(err), \"cloud\") end\
+      warned = not ok and err or nil\
+    end\
+    sleep(15 * 60)\
+  end\
+end\
+\
+return M\
 ",
 ["pogos/boot.lua"] = "-- PogOS boot: systemd-style log, boot logo, welcome/logon screen, then the desktop.\
 package.path = \"/?.lua;/?/init.lua;\" .. package.path\
@@ -2027,7 +2672,7 @@ local function status(msg)\
 end\
 \
 -- XP-style welcome screen: click your name, type your password. Returns user name, or nil to shut down.\
-local function welcome(users, names)\
+local function welcome(users, names, logged)\
   local selected, err\
   while true do\
     ui.fill(t, 1, 1, W, H, colors.cyan)\
@@ -2046,6 +2691,7 @@ local function welcome(users, names)\
       local bg = selected == name and colors.blue or colors.cyan\
       ui.fill(t, mid + 3, y, 4, 2, users[name].color or colors.orange)\
       ui.text(t, mid + 9, y, name, colors.white, bg)\
+      if logged and logged[name] then ui.text(t, mid + 9, y + 1, \"Logged on\", colors.lightBlue, bg) end\
       tiles[#tiles + 1] = { x = mid + 2, y = y - 1, w = W - mid - 3, h = 4, name = name }\
     end\
     ui.text(t, 2, H - 1, \" \\7 \", colors.white, colors.red)\
@@ -2145,6 +2791,88 @@ local function installUpdates()\
   os.reboot()\
 end\
 \
+-- Who logs on next: the welcome screen (or the Server logon box). nil: turn off.\
+local function pickUser(logged)\
+  local users = settings.get(\"pogos.users\", {})\
+  local names = {}\
+  for n in pairs(users) do names[#names + 1] = n end\
+  table.sort(names)\
+  if #names == 0 then return nil, \"No PogOS users. Run /pogos/setup.lua again.\" end\
+  if phone then return users[settings.get(\"pogos.lastUser\", \"\")] and settings.get(\"pogos.lastUser\") or names[1] end -- the lock screen asks for the password\
+  if edition == \"server\" then return serverLogon(users) end\
+  return welcome(users, names, logged)\
+end\
+\
+-- Fast User Switching: every logged-on user's desktop runs at once, each drawing into its own hidden window.\
+-- The one on screen (or the welcome screen) gets keyboard and mouse; all get the rest (timers, network).\
+-- They share one pognet login: a second login would replace the first at the POP.\
+-- Returns \"logoff\" when the last user logs off, or \"shutdown\" / \"restart\".\
+local INPUT = { mouse_click = true, mouse_up = true, mouse_drag = true, mouse_scroll = true, key = true, key_up = true, char = true, paste = true, file_transfer = true, terminate = true }\
+local function desktops(first)\
+  local list, active, logon, switching = {}, nil, nil, false\
+  local net = require(\"pogos.netd\")(function(...) if active and active.api then active.api.notify(...) end end)\
+  local function step(c, ev) -- resume one task with one event; false once it has finished\
+    if ev and c.filter and c.filter ~= ev[1] and ev[1] ~= \"terminate\" then return true end\
+    local prev = term.redirect(c.win or t)\
+    _G.pogos = c.api\
+    local ok, res = coroutine.resume(c.co, table.unpack(ev or {}, 1, ev and ev.n or 0))\
+    c.api = c.api or _G.pogos -- the desktop publishes its pogos API on first run\
+    term.redirect(prev)\
+    if not ok then error(res, 0) end\
+    if coroutine.status(c.co) == \"dead\" then c.result = res return false end\
+    c.filter = res\
+    return true\
+  end\
+  local function show(s)\
+    for _, x in ipairs(list) do x.win.setVisible(x == s) end\
+    active = s\
+  end\
+  local function start(user)\
+    fs.makeDir(\"/home/\" .. user .. \"/Documents\")\
+    local s = { user = user, win = window.create(t, 1, 1, W, H, false) }\
+    s.co = coroutine.create(function()\
+      return wm.run({ user = user, shell = shell, hash = hash, net = net, switch = function() switching = true end })\
+    end)\
+    list[#list + 1] = s\
+    show(s)\
+    step(s)\
+  end\
+  local function toLogon()\
+    show(nil)\
+    local logged = {}\
+    for _, s in ipairs(list) do logged[s.user] = true end\
+    logon = { co = coroutine.create(function() return pickUser(logged) end) }\
+    step(logon)\
+  end\
+  local nt = { co = coroutine.create(net.run) }\
+  step(nt)\
+  start(first)\
+  while true do\
+    if switching then switching = false toLogon() end\
+    local ev = table.pack(os.pullEventRaw())\
+    local targets = INPUT[ev[1]] and { logon or active } or { nt, logon, table.unpack(list) }\
+    for _, c in pairs(targets) do\
+      if not step(c, ev) then\
+        if c == nt then error(\"pognet stopped\", 0) end\
+        if c == logon then\
+          logon = nil\
+          if not c.result then return \"shutdown\" end\
+          settings.set(\"pogos.lastUser\", c.result)\
+          settings.save()\
+          local back\
+          for _, s in ipairs(list) do if s.user == c.result then back = s end end\
+          if back then show(back) back.win.redraw() else start(c.result) end\
+        else -- a desktop finished\
+          if c.result == \"shutdown\" or c.result == \"restart\" then return c.result end -- shortcut: other users' unsaved work goes too; XP warned first\
+          for i, s in ipairs(list) do if s == c then table.remove(list, i) end end\
+          if #list == 0 then return \"logoff\" end\
+          if active == c then toLogon() end\
+        end\
+      end\
+    end\
+  end\
+end\
+\
 local function main()\
   ui.palette(t)\
   if update.staged() then installUpdates() end\
@@ -2170,21 +2898,17 @@ local function main()\
   ui.palette(t)\
   if mode == \"normal\" then bootLogo() end\
   while true do\
-    local users = settings.get(\"pogos.users\", {})\
-    local names = {}\
-    for n in pairs(users) do names[#names + 1] = n end\
-    table.sort(names)\
-    if #names == 0 then return printError(\"No PogOS users. Run /pogos/setup.lua again.\") end\
-    local user\
-    if phone then user = users[settings.get(\"pogos.lastUser\", \"\")] and settings.get(\"pogos.lastUser\") or names[1] -- the lock screen asks for the password\
-    elseif edition == \"server\" then user = serverLogon(users) else user = welcome(users, names) end\
+    local user, err = pickUser()\
+    if err then return printError(err) end\
     if not user then break end\
     settings.set(\"pogos.lastUser\", user)\
     settings.save()\
     status(\"Welcome\")\
     chime({ 12, 16, 19, 24 })\
     fs.makeDir(\"/home/\" .. user .. \"/Documents\")\
-    local r = (phone and require(\"pogos.phone\") or wm).run({ user = user, shell = shell, hash = hash, safe = mode ~= \"normal\", network = mode == \"safenet\" })\
+    local r\
+    if phone or mode ~= \"normal\" then r = (phone and require(\"pogos.phone\") or wm).run({ user = user, shell = shell, hash = hash, safe = mode ~= \"normal\", network = mode == \"safenet\" })\
+    else r = desktops(user) end\
     if r == \"restart\" then status(\"PogOS is restarting...\") sleep(0.5) os.reboot() end\
     if r == \"shutdown\" then break end\
     status(\"Logging off...\")\
@@ -2213,6 +2937,7 @@ local client = require(\"pog.client\")\
 local update = require(\"pogos.update\")\
 \
 local LOG, WWW = \"/pogos/data/messages.log\", \"srv/www\"\
+local CHAT = require(\"pog.net\").service(\"chat\")\
 \
 return function(notify)\
   local net = { status = \"offline\", hits = 0 }\
@@ -2328,6 +3053,14 @@ return function(notify)\
     end\
     if kind == \"data\" and type(data) == \"table\" and data.pogweb == \"get\" and serve(src, data) then return end\
     if kind == \"pong\" and data == \"pogos-keepalive\" then return end\
+    -- Room messages that mention you (or all of them, pogos.roomAlerts = \"all\"): PogChat rooms you have saved.\
+    if src == CHAT and kind == \"data\" and type(data) == \"table\" and data.chat == \"msg\" and session and data.from ~= session.name then\
+      local text, mode = tostring(data.text):gsub(\"%c\", \" \"):sub(1, 200), settings.get(\"pogos.roomAlerts\", \"mentions\")\
+      local me = (require(\"pog.net\").account(session.name) or \"\"):match(\"^[^.]*\"):lower() -- pc.rob.pognet -> rob\
+      if mode == \"all\" or mode == \"mentions\" and me ~= \"\" and text:lower():find(me, 1, true) then\
+        notify(\"#\" .. tostring(data.room), tostring(data.from) .. \": \" .. text, \"messenger\")\
+      end\
+    end\
     if kind == \"data\" and type(data) == \"table\" and type(data.pogmsg) == \"string\" then\
       local text = data.pogmsg:gsub(\"%c\", \" \"):sub(1, 200)\
       log({ t = os.epoch(\"utc\"), peer = src, text = text })\
@@ -2349,8 +3082,12 @@ return function(notify)\
       if s then\
         session, net.status = s, \"online\"\
         notify(\"Network connected\", \"You are online as \" .. s.name, \"network\")\
-        local quiet = 0\
+        local quiet, joined = 0, -60\
         while session == s do\
+          if settings.get(\"pogos.roomAlerts\", \"mentions\") ~= \"off\" and os.clock() - joined >= 60 then -- rooms drop quiet members after 5 minutes\
+            joined = os.clock()\
+            for _, r in ipairs(settings.get(\"pogos.rooms\", { \"lobby\" })) do s:send(CHAT, { chat = \"join\", room = r, quiet = true }) end\
+          end\
           local src, data, kind = s:receive(5)\
           if src then\
             quiet, net.status = 0, \"online\"\
@@ -2383,7 +3120,7 @@ local SHELL = \"/rom/programs/shell.lua\"\
 -- Apps that work on a 26-wide screen (the desktop-sized games and server tools are left out).\
 local FITS = { explorer = true, messenger = true, mail = true, bank = true, terminal = true, notepad = true, paint = true,\
   documents = true, files = true, network = true, control = true, update = true, about = true, worm = true, adventure = true,\
-  store = true, cloud = true }\
+  store = true, cloud = true, media = true }\
 local TILES = { \"messenger\", \"mail\", \"bank\", \"explorer\", \"terminal\", \"documents\", \"control\", \"update\" }\
 local SYS = { { \"Lock\", \"lock\" }, { \"Restart\", \"restart\" }, { \"Turn off\", \"shutdown\" } }\
 \
@@ -2744,6 +3481,7 @@ local function run(o)\
   if o.safe and not o.network then pogos.net.status = \"off in Safe Mode\"\
   else spawn({ title = \"pognet\", bg = true }, pogos.net.run) end\
   if not o.safe then spawn({ title = \"update\", bg = true }, require(\"pogos.update\").background, notify) end\
+  if not o.safe then spawn({ title = \"backup\", bg = true }, require(\"pogos.backup\").background, notify) end\
   clock = os.startTimer(1)\
 \
   while not result do\
@@ -2837,8 +3575,8 @@ if files then\
   screen(\"PogOS Licensing Agreement\", \"PogOS is free software from Pog Software, made for pognet.\\n\\n\"\
     .. \"1. You may copy, share and change PogOS.\\n2. PogOS comes with no warranty. If it eats your files, the Recycle Bin is in /.trash.\\n\"\
     .. \"3. Setup replaces /startup.lua. Your old one is kept as /startup.lua.bak.\\n4. Be nice on pognet.\",\
-    \"F8=I agree  ESC=I do not agree\")\
-  if waitKey(keys.f8, keys.escape) == keys.escape then return quit() end\
+    \"F8=I agree  F3=I do not agree\")\
+  if waitKey(keys.f8, keys.f3) == keys.f3 then return quit() end\
 \
   local y = screen(\"PogOS Setup\", \"The following shows the disk on this computer.\\n\\nSetup needs \" .. math.ceil(need / 1024) .. \" KB.\",\
     \"ENTER=Install  F3=Quit\")\
@@ -3198,6 +3936,8 @@ ui.ICONS = {\
   about = { \"..bbbb..\", \".bb00bb.\", \".bbbbbb.\", \".bb00bb.\", \".bb00bb.\", \"..bbbb..\" },\
   store = { \"..1..1..\", \".1....1.\", \"11111111\", \"1e1111e1\", \"11111111\", \"........\" },\
   cloud = { \"........\", \"..3333..\", \".333333.\", \"33333333\", \"bbbbbbbb\", \"........\" },\
+  taskmgr = { \"88888888\", \"8ffff5f8\", \"8f5f5ff8\", \"85fffff8\", \"88888888\", \"........\" },\
+  media = { \"..9999..\", \".900009.\", \"900ff009\", \"900ff009\", \".900009.\", \"..9999..\" },\
 }\
 \
 -- Pixel lookup for an icon drawn with its top-left character at (x, y). Returns nil outside or on \".\".\
@@ -3339,8 +4079,16 @@ function M.bundle(files)\
   return { list = files[M.LIST], signed = files[M.SIG] ~= nil, get = function(p) return files[p], \"missing \" .. p end }\
 end\
 \
+-- Does the file on disk still match hash h? Yields first: hashing every file takes longer than CC allows unbroken.\
+local function intact(p, h)\
+  os.queueEvent(\"pogos_yield\") os.pullEvent(\"pogos_yield\")\
+  local d = read(p)\
+  return d ~= nil and sha.digest(d) == h\
+end\
+\
 -- Which files differ from the source's build. Returns paths, its manifest, { list, sig }; or nil, reason.\
-function M.check(src)\
+-- repair: also hash the real files, so ones edited or damaged since install are fetched again.\
+function M.check(src, repair)\
   if type(src.list) ~= \"string\" then return nil, \"no files.txt in that build\" end\
   local key, sig, err = read(M.KEY), nil, nil\
   if key then\
@@ -3354,7 +4102,7 @@ function M.check(src)\
   local theirs, mine, todo = M.parse(src.list), M.installed(), {}\
   for p, h in pairs(theirs.files) do\
     if not M.allowed(p) then return nil, \"that build has a file outside PogOS: \" .. tostring(p) end\
-    if mine.files[p] ~= h or not fs.exists(p) then todo[#todo + 1] = p end\
+    if mine.files[p] ~= h or not fs.exists(p) or repair and not intact(p, h) then todo[#todo + 1] = p end\
   end\
   table.sort(todo)\
   return todo, theirs, { list = src.list, sig = sig }\
@@ -3460,13 +4208,30 @@ local makeNet = require(\"pogos.netd\")\
 \
 local SHELL = \"/rom/programs/shell.lua\"\
 \
+local function readLines(p)\
+  local f = fs.exists(p) and fs.open(p, \"r\")\
+  if not f then return {} end\
+  local out = {}\
+  for l in (f.readAll() or \"\"):gmatch(\"[^\\r\\n]+\") do out[#out + 1] = l end\
+  f.close()\
+  return out\
+end\
+\
 -- Apps installed from PogApps (pogget install): /apps/<name>/<name>.lua. Re-run in place when they change.\
+-- Optional in the package: name.txt (display name, first line) and icon.txt (6 lines of 8 blit colours, \".\" clear).\
 local function userApps(list, byId)\
   for i = #list, 1, -1 do if list[i].user then byId[list[i].id] = nil table.remove(list, i) end end\
   for _, n in ipairs(fs.isDir(\"/apps\") and fs.list(\"/apps\") or {}) do\
-    local path = \"/apps/\" .. n .. \"/\" .. n .. \".lua\"\
+    local dir = \"/apps/\" .. n .. \"/\"\
+    local path = dir .. n .. \".lua\"\
     if fs.exists(path) then\
       local a = { id = \"app:\" .. n, name = n, icon = \"file\", path = path, w = 42, h = 14, loose = true, user = true }\
+      local name = (readLines(dir .. \"name.txt\")[1] or \"\"):gsub(\"%c\", \"\"):match(\"^%s*(.-)%s*$\")\
+      if name ~= \"\" then a.name = name:sub(1, 24) end\
+      local icon = readLines(dir .. \"icon.txt\")\
+      local good = #icon == 6\
+      for _, l in ipairs(icon) do good = good and #l == 8 and l:match(\"^[0-9a-f%.]+$\") ~= nil end\
+      if good then ui.ICONS[a.id] = icon a.icon = a.id end\
       list[#list + 1], byId[a.id] = a, a\
     end\
   end\
@@ -3479,7 +4244,7 @@ local function apps(home, edition)\
     { id = \"mail\", name = \"Pog Mail\", icon = \"mail\", path = \"/pogos/apps/mail.lua\", w = 46, h = 15, pin = true },\
     { id = \"bank\", name = \"Pog Wallet\", icon = \"bank\", path = \"/pogos/apps/bank.lua\", w = 40, h = 13, pin = true },\
     { id = \"terminal\", name = \"Terminal\", icon = \"terminal\", path = SHELL, w = 42, h = 13, loose = true, pin = true },\
-    { id = \"notepad\", name = \"Notepad\", icon = \"notepad\", path = \"/rom/programs/edit.lua\", args = { home .. \"/Documents/notes.txt\" }, w = 42, h = 13, pin = true, loose = true },\
+    { id = \"notepad\", name = \"Notepad\", icon = \"notepad\", path = \"/pogos/apps/notepad.lua\", args = { home .. \"/Documents/notes.txt\" }, w = 42, h = 13, pin = true },\
     { id = \"paint\", name = \"Paint\", icon = \"paint\", path = \"/rom/programs/fun/advanced/paint.lua\", args = { home .. \"/Documents/picture\" }, w = 44, h = 15, loose = true },\
     { id = \"files\", name = \"My Computer\", icon = \"computer\", path = \"/pogos/apps/files.lua\", args = { \"/\" }, w = 40, h = 13, place = true },\
     { id = \"documents\", name = \"My Documents\", icon = \"documents\", path = \"/pogos/apps/files.lua\", args = { home .. \"/Documents\" }, w = 40, h = 13, place = true },\
@@ -3488,6 +4253,8 @@ local function apps(home, edition)\
     { id = \"control\", name = \"Control Panel\", icon = \"control\", path = \"/pogos/apps/control.lua\", w = 42, h = 16, place = true },\
     { id = \"cloud\", name = \"PogFiles\", icon = \"cloud\", path = \"/pogos/apps/cloud.lua\", w = 40, h = 13, place = true },\
     { id = \"store\", name = \"PogApps\", icon = \"store\", path = \"/pogos/apps/store.lua\", w = 42, h = 14 },\
+    { id = \"media\", name = \"Media Player\", icon = \"media\", path = \"/pogos/apps/media.lua\", w = 38, h = 12 },\
+    { id = \"taskmgr\", name = \"Task Manager\", icon = \"taskmgr\", path = \"/pogos/apps/taskmgr.lua\", w = 40, h = 13, single = true },\
     { id = \"update\", name = \"PogOS Update\", icon = \"update\", path = \"/pogos/apps/update.lua\", w = 40, h = 14 },\
     { id = \"about\", name = \"About PogOS\", icon = \"about\", path = \"/pogos/apps/about.lua\", w = 34, h = 11, place = true },\
     { id = \"worm\", name = \"Worm\", icon = \"game\", path = \"/rom/programs/fun/worm.lua\", w = 40, h = 14, loose = true },\
@@ -3534,6 +4301,24 @@ local WALLPAPERS = {\
   end,\
   safe = function() return \"f\" end,\
 }\
+\
+-- A picture file as wallpaper: Paint's format (one hex colour char per pixel, space = none), stretched to fit.\
+local function pictureWall(path)\
+  local rows = {}\
+  local f = fs.exists(path) and not fs.isDir(path) and fs.open(path, \"r\")\
+  if not f then return nil end\
+  for l in ((f.readAll() or \"\") .. \"\\n\"):gmatch(\"(.-)\\r?\\n\") do rows[#rows + 1] = l end\
+  f.close()\
+  while #rows > 0 and rows[#rows] == \"\" do rows[#rows] = nil end\
+  local iw = 0\
+  for _, l in ipairs(rows) do iw = math.max(iw, #l) end\
+  if iw == 0 then return nil end\
+  return function(px, py, PW, PH)\
+    local l = rows[math.floor((py - 1) * #rows / PH) + 1]\
+    local c = l and l:sub(math.floor((px - 1) * iw / PW) + 1, math.floor((px - 1) * iw / PW) + 1)\
+    return c and c:match(\"^[0-9a-f]$\") or \"f\"\
+  end\
+end\
 \
 -- Screen savers: draw(t, W, H, state) once per frame; state starts as {}.\
 local SAVERS = {\
@@ -3595,7 +4380,8 @@ local function run(o)\
   local APPS, APP = apps(home, edition)\
   local procs, nextId = {}, 1 -- z-order: last is on top\
   local focus, current, capture, drag\
-  local menu, search, sel, allProgs = false, \"\", 1, false\
+  local menu, search, sel, allProgs = false, \"\", 1, false -- allProgs: false, or the page shown (1, 2, ...)\
+  local newApps = {} -- app ids installed this session and not opened yet: highlighted in All Programs\
   local dialog, balloon\
   local held = {}\
   local result\
@@ -3652,7 +4438,7 @@ local function run(o)\
     local w, h = math.min(spec.w or 40, W), math.min(spec.h or 12, H - 2)\
     local n = 0 for _, q in ipairs(procs) do if not q.bg then n = n + 1 end end -- background procs take no cascade slot\
     n = n % 6\
-    local p = { id = nextId, title = spec.title, loose = spec.loose, bg = spec.bg, icon = spec.icon,\
+    local p = { id = nextId, title = spec.title, loose = spec.loose, bg = spec.bg, icon = spec.icon, app = spec.app,\
       x = math.max(1, math.min(W - w + 1, 3 + n * 3)), y = math.max(1, math.min(H - 1 - h, 1 + n)), w = w, h = h }\
     nextId = nextId + 1\
     p.win = window.create(native, p.x, p.y + 1, w, h, false)\
@@ -3676,9 +4462,13 @@ local function run(o)\
   local function launch(id, ...)\
     local app = APP[id]\
     if not app then return nil end\
+    newApps[id] = nil\
+    if app.single then -- one Task Manager: bring it forward\
+      for _, p in ipairs(procs) do if p.app == id then setFocus(p) dirty = true return p end end\
+    end\
     local args = select(\"#\", ...) > 0 and table.pack(...) or app.args or {}\
     local cmd = app.path == SHELL and {} or { app.path, table.unpack(args, 1, args.n or #args) }\
-    return spawn({ title = app.name, w = app.w, h = app.h, icon = app.icon }, function()\
+    return spawn({ title = app.name, w = app.w, h = app.h, icon = app.icon, app = id }, function()\
       -- The shell reports a program's error with printError from this env: catch it for the crash dialog.\
       local e, err = env(), nil\
       if #cmd > 0 then -- not the Terminal: its shell stays open and shows errors itself\
@@ -3747,8 +4537,21 @@ local function run(o)\
     { app = \"explorer\", label = \"PogNet\", icon = \"explorer\" },\
   }\
   if edition == \"server\" then DESK[4] = { app = \"server\", label = \"Server Mgr\", icon = \"server\" } end\
-  for i, d in ipairs(DESK) do d.x, d.y, d.lx, d.lw = 5, 1 + (i - 1) * 4, 1, 12 end\
-  DESK[#DESK + 1] = { app = \"recycle\", label = \"Recycle Bin\", icon = \"recycle\", x = W - 7, y = H - 5, lx = W - 11, lw = 12 }\
+  for i, d in ipairs(DESK) do d.x, d.y, d.lw = 5, 1 + (i - 1) * 4, 12 end\
+  for i, d in ipairs({ { app = \"mail\", label = \"Pog Mail\", icon = \"mail\" }, { app = \"messenger\", label = \"Messenger\", icon = \"messenger\" },\
+    { app = \"bank\", label = \"Pog Wallet\", icon = \"bank\" }, { app = \"notepad\", label = \"Notepad\", icon = \"notepad\" } }) do\
+    d.x, d.y, d.lw = 17, 1 + (i - 1) * 4, 12\
+    DESK[#DESK + 1] = d\
+  end\
+  DESK[#DESK + 1] = { app = \"recycle\", label = \"Recycle Bin\", icon = \"recycle\", x = W - 7, y = H - 5, lw = 12, corner = true }\
+  -- Icons the user dragged keep their place: { [app] = { x, y } } in ~/.desktop\
+  local DESKFILE = home .. \"/.desktop\"\
+  local moved = require(\"pog.db\").load(DESKFILE)\
+  for _, d in ipairs(DESK) do\
+    local m = moved[d.app]\
+    if type(m) == \"table\" and tonumber(m[1]) and tonumber(m[2]) then d.x, d.y, d.corner = m[1], m[2], nil end\
+  end\
+  local deskDrag -- { i, ox, oy, mx, my } while an icon is dragged\
 \
   local function stamp(x, y, s, fg) -- text onto the wallpaper\
     local r = desk[y]\
@@ -3756,9 +4559,14 @@ local function run(o)\
   end\
 \
   local function buildDesk()\
-    local bin = DESK[#DESK] -- the Recycle Bin follows the bottom-right corner when the screen changes\
-    bin.x, bin.y, bin.lx = W - 7, H - 5, W - 11\
-    local wall = o.safe and WALLPAPERS.safe or WALLPAPERS[settings.get(\"pogos.wallpaper\", edition == \"server\" and \"server\" or \"bliss\")] or WALLPAPERS.bliss\
+    local bin = DESK[#DESK] -- the Recycle Bin follows the bottom-right corner when the screen changes, until moved\
+    if bin.corner then bin.x, bin.y = W - 7, H - 5 end\
+    for _, d in ipairs(DESK) do -- labels centre under the icon; icons stay on screen\
+      d.x, d.y = math.max(1, math.min(d.x, W - 3)), math.max(1, math.min(d.y, H - 4))\
+      d.lx = d.x - 4\
+    end\
+    local pick = settings.get(\"pogos.wallpaper\", edition == \"server\" and \"server\" or \"bliss\")\
+    local wall = o.safe and WALLPAPERS.safe or WALLPAPERS[pick] or pictureWall(pick) or WALLPAPERS.bliss\
     local PW, PH = W * 2, (H - 1) * 3\
     desk = ui.sextants(W, H - 1, function(px, py)\
       for _, d in ipairs(DESK) do\
@@ -3782,6 +4590,12 @@ local function run(o)\
         native.setCursorPos(x, y)\
         native.blit(s, (\"0\"):rep(#s), bg)\
       end\
+    end\
+    if deskDrag and deskDrag.mx then -- where the dragged icon will land\
+      local d = DESK[deskDrag.i]\
+      local x, y = math.max(1, math.min(deskDrag.mx - deskDrag.ox, W - 3)), math.max(1, math.min(deskDrag.my - deskDrag.oy, H - 4))\
+      ui.fill(native, x, y, 4, 2, colors.lightBlue)\
+      ui.center(native, y + 2, ui.trunc(d.label, d.lw), colors.white, colors.blue, x - 4, d.lw)\
     end\
   end\
 \
@@ -3890,19 +4704,24 @@ local function run(o)\
     elseif allProgs then\
       ui.fill(native, x, y + 2, w, h - 3, colors.white)\
       local per = h - 4\
-      for i, a in ipairs(APPS) do\
-        local col = math.floor((i - 1) / per)\
-        if col > 1 then break end -- shortcut: two columns (22 apps), then the rest only via search; page it if people install that many\
-        smAdd(x + col * 16, y + 2 + (i - 1) % per, 16, a.name, colors.black, colors.white, { app = a.id }, colors.blue)\
+      local pages = math.ceil(#APPS / (per * 2))\
+      allProgs = math.min(allProgs, pages)\
+      for i = (allProgs - 1) * per * 2 + 1, math.min(#APPS, allProgs * per * 2) do\
+        local a, k = APPS[i], i - 1 - (allProgs - 1) * per * 2\
+        local bg = newApps[a.id] and colors.yellow or colors.white\
+        smAdd(x + math.floor(k / per) * 16, y + 2 + k % per, 16, a.name, colors.black, bg, { app = a.id }, newApps[a.id] and colors.orange or colors.blue)\
       end\
-      smAdd(x, y + h - 2, w, \"\\17 Back\", colors.black, colors.white, { back = true })\
+      smAdd(x, y + h - 2, 10, \"\\17 Back\", colors.black, colors.white, { back = true })\
+      if pages > 1 then\
+        smAdd(x + w - 13, y + h - 2, 13, (\"Page %d/%d \\16\"):format(allProgs, pages), colors.black, colors.white, { page = allProgs % pages + 1 })\
+      end\
     else\
       local row = y + 2\
       for _, a in ipairs(APPS) do\
         if a.pin then smAdd(x, row, left, a.name, colors.black, colors.white, { app = a.id }, colors.blue) row = row + 1 end\
         if a.id == \"messenger\" then ui.fill(native, x + 1, row, left - 2, 1, colors.white, \"\\140\", colors.lightGray) row = row + 1 end\
       end\
-      smAdd(x, y + h - 2, left, \"All Programs \\16\", colors.black, colors.white, { all = true }, colors.green)\
+      smAdd(x, y + h - 2, left, \"All Programs \\16\", colors.black, next(newApps) and colors.yellow or colors.white, { all = true }, colors.green)\
       row = y + 2\
       for _, a in ipairs(APPS) do\
         if a.place then smAdd(x + left, row, right, a.name, colors.black, colors.lightBlue, { app = a.id }) row = row + 1 end\
@@ -3918,14 +4737,24 @@ local function run(o)\
 \
   local function drawDialog()\
     local d = dialog\
-    local w = d.w or 36\
+    local need = 3\
+    for _, b in ipairs(d.buttons) do need = need + #b[1] + 3 end\
+    local w = math.min(W, math.max(d.w or 36, need)) -- four Turn Off buttons need 44\
     local lines = ui.wrap(d.text or \"\", w - 4)\
-    local h = #lines + 5\
+    local h = #lines + 5 + (d.input and 2 or 0)\
     local x, y = math.floor((W - w) / 2) + 1, math.floor((H - 1 - h) / 2) + 1\
     ui.fill(native, x, y, w, 1, colors.blue)\
     ui.text(native, x + 1, y, ui.trunc(d.title, w - 2), colors.white, colors.blue)\
     ui.fill(native, x, y + 1, w, h - 1, colors.lightGray)\
     for i, l in ipairs(lines) do ui.text(native, x + 2, y + 1 + i, l, colors.black, colors.lightGray) end\
+    local cursor\
+    if d.input then\
+      local iy, iw = y + #lines + 3, w - 4\
+      local shown = d.input:sub(-(iw - 2))\
+      ui.fill(native, x + 2, iy, iw, 1, colors.white)\
+      ui.text(native, x + 3, iy, shown, colors.black, colors.white)\
+      cursor = { x + 3 + #shown, iy, colors.black }\
+    end\
     d.rects = {}\
     local bx = x + w - 1\
     for i = #d.buttons, 1, -1 do\
@@ -3933,6 +4762,7 @@ local function run(o)\
       bx = bx - #b[1] - 3\
       d.rects[i] = ui.button(native, bx, y + h - 2, b[1], b[3] or (b[2] == colors.lightGray and colors.black or colors.white), b[2] == colors.lightGray and colors.white or b[2])\
     end\
+    return cursor\
   end\
 \
   local function drawBalloon()\
@@ -4006,7 +4836,7 @@ local function run(o)\
       for _, p in ipairs(procs) do if not p.bg and not p.min then drawFrame(p) end end\
       drawTaskbar()\
       if balloon then drawBalloon() end\
-      if dialog then drawDialog()\
+      if dialog then cursor = drawDialog()\
       elseif menu then cursor = drawMenu()\
       else\
         local p = focus\
@@ -4039,16 +4869,53 @@ local function run(o)\
         { \"Restart\", colors.green, nil, \"restart\" }, { \"Cancel\", colors.lightGray } } }\
   end\
 \
+  -- The Run box: a folder opens in My Computer, a pognet address in Explorer, anything else runs.\
+  local function runLine(line)\
+    line = line:match(\"^%s*(.-)%s*$\")\
+    if line == \"\" then return end\
+    if fs.isDir(line) then launch(\"files\", line)\
+    elseif line:find(\"%.pognet\") or line:match(\"^about:\") then launch(\"explorer\", line)\
+    else runCommand(line) end\
+  end\
+\
+  local function runBox()\
+    dialog = { title = \"Run\", text = \"Type the name of a program, folder or pognet address, and PogOS will open it for you.\", input = \"\",\
+      buttons = { { \"OK\", colors.green, nil, function(d) runLine(d.input) end }, { \"Cancel\", colors.lightGray } } }\
+  end\
+\
+  -- A button's [4]: a string ends the session with that result, a function runs with the dialog.\
+  local function press(b)\
+    local d = dialog\
+    dialog = nil\
+    if type(b[4]) == \"function\" then b[4](d) else result = b[4] end\
+  end\
+\
+  -- A disc or floppy went into a drive: XP's \"What do you want PogOS to do?\"\
+  local function autoplay(side)\
+    if not settings.get(\"pogos.autoplay\", true) or locked or dialog then return end\
+    if disk.hasAudio(side) then\
+      dialog = { title = \"AutoPlay\", text = tostring(disk.getAudioTitle(side) or \"Music disc\") .. \"\\n\\nWhat do you want PogOS to do?\",\
+        buttons = { { \"Play\", colors.green, nil, function() launch(\"media\", side) end }, { \"Take no action\", colors.lightGray } } }\
+    elseif disk.hasData(side) then\
+      local mount = disk.getMountPath(side)\
+      dialog = { title = \"AutoPlay\", text = tostring(disk.getLabel(side) or \"Floppy disk\") .. \" (/\" .. mount .. \")\\n\\nWhat do you want PogOS to do?\",\
+        buttons = { { \"Open folder\", colors.blue, nil, function() launch(\"files\", \"/\" .. mount) end }, { \"Take no action\", colors.lightGray } } }\
+    end\
+  end\
+\
   local function act(a)\
     menu = false\
     if a.app then launch(a.app)\
     elseif a.cmd then runCommand(a.cmd)\
-    elseif a.all then menu, allProgs = true, true\
+    elseif a.all then menu, allProgs = true, 1\
+    elseif a.page then menu, allProgs = true, a.page\
     elseif a.back then menu, allProgs = true, false\
-    elseif a.run then openMenu(\"search\")\
+    elseif a.run then runBox()\
     elseif a.lock then locked = { text = \"\" }\
     elseif a.logoff then\
       dialog = { title = \"Log Off PogOS\", text = \"Are you sure you want to log off?\", buttons = { { \"Log Off\", colors.orange, nil, \"logoff\" }, { \"Cancel\", colors.lightGray } } }\
+      -- Fast User Switching: back to the welcome screen with this desktop still running (not on a monitor: one screen per desktop)\
+      if o.switch and not monSide then table.insert(dialog.buttons, 1, { \"Switch User\", colors.green, nil, function() menu = false o.switch() end }) end\
     elseif a.turnoff then confirmTurnOff() end\
   end\
 \
@@ -4068,11 +4935,7 @@ local function run(o)\
 \
     if dialog then\
       for i, r in ipairs(dialog.rects or {}) do\
-        if ui.hit(r, x, y) then\
-          result = dialog.buttons[i][4]\
-          dialog = nil\
-          return\
-        end\
+        if ui.hit(r, x, y) then return press(dialog.buttons[i]) end\
       end\
       return\
     end\
@@ -4120,15 +4983,21 @@ local function run(o)\
     for i, d in ipairs(DESK) do\
       if (x >= d.x and x < d.x + 4 and y >= d.y and y <= d.y + 1) or (y == d.y + 2 and x >= d.lx and x < d.lx + d.lw) then\
         deskSel = i\
-        if dbl then launch(d.app) end\
+        if dbl then launch(d.app) else deskDrag = { i = i, ox = x - d.x, oy = y - d.y } end\
       end\
     end\
   end\
 \
   local function key(k)\
     if dialog then\
-      if k == keys.escape then dialog = nil end\
+      if k == keys.escape then dialog = nil\
+      elseif dialog.input and k == keys.backspace then dialog.input = dialog.input:sub(1, -2)\
+      elseif dialog.input and k == keys.enter then press(dialog.buttons[1]) end\
       return true\
+    end\
+    local ctrl = held[keys.leftCtrl] or held[keys.rightCtrl]\
+    if ctrl and (k == keys.delete and (held[keys.leftAlt] or held[keys.rightAlt]) or k == keys.escape and (held[keys.leftShift] or held[keys.rightShift])) then\
+      menu = false launch(\"taskmgr\") return true -- Ctrl+Alt+Del (CC has no Esc key: it closes the GUI)\
     end\
     if held[keys.leftAlt] or held[keys.rightAlt] then\
       if k == keys.f4 then if focus then close(focus) end return true end\
@@ -4183,7 +5052,14 @@ local function run(o)\
     end\
     if e == \"monitor_resize\" and ev[2] == monSide or e == \"pogos_settings\" or e == \"peripheral\" or e == \"peripheral_detach\" then\
       local want = settings.get(\"pogos.display\", \"computer\")\
-      if e == \"pogos_settings\" then userApps(APPS, APP) end -- PogApps installs/removes say so this way\
+      if e == \"pogos_settings\" then -- PogApps installs/removes say so this way\
+        local before = {}\
+        for _, a in ipairs(APPS) do before[a.id] = true end\
+        userApps(APPS, APP)\
+        for _, a in ipairs(APPS) do\
+          if not before[a.id] then newApps[a.id] = true notify(\"New program installed\", a.name .. \" is in All Programs. Click to open it.\", a.id) end\
+        end\
+      end\
       if e == \"pogos_settings\" or ev[2] == want or ev[2] == monSide then relayout() end\
     end\
     if e ~= \"timer\" and e ~= \"pog_message\" and e ~= \"modem_message\" then dirty = true end\
@@ -4212,15 +5088,25 @@ local function run(o)\
           p.w, p.h = math.max(14, math.min(W - p.x + 1, x - p.x + 1)), math.max(3, math.min(H - 1 - p.y, y - p.y))\
           resized(p)\
         end\
-      elseif capture then forward(capture, \"mouse_drag\", ev[2], ev[3], ev[4]) end\
+      elseif capture then forward(capture, \"mouse_drag\", ev[2], ev[3], ev[4])\
+      elseif deskDrag then deskDrag.mx, deskDrag.my = ev[3], ev[4] end\
     elseif e == \"mouse_up\" then\
       drag = nil\
+      if deskDrag and deskDrag.mx then\
+        local d = DESK[deskDrag.i]\
+        d.x, d.y, d.corner = deskDrag.mx - deskDrag.ox, deskDrag.my - deskDrag.oy, nil\
+        buildDesk()\
+        moved[d.app] = { d.x, d.y }\
+        require(\"pog.db\").save(DESKFILE, moved)\
+      end\
+      deskDrag = nil\
       if capture then forward(capture, \"mouse_up\", ev[2], ev[3], ev[4]) capture = nil end\
     elseif e == \"mouse_scroll\" then\
       local p = not menu and not dialog and windowAt(ev[3], ev[4])\
       if p and ev[4] > p.y then forward(p, \"mouse_scroll\", ev[2], ev[3], ev[4]) end\
     elseif e == \"key\" or e == \"key_up\" or e == \"char\" or e == \"paste\" or e == \"terminate\" then\
       if e == \"key\" and key(ev[2]) then return end\
+      if dialog and dialog.input and (e == \"char\" or e == \"paste\") then dialog.input = dialog.input .. ev[2] return end\
       if menu and (e == \"char\" or e == \"paste\") then\
         search, sel = search .. ev[2], 1\
         return\
@@ -4230,6 +5116,26 @@ local function run(o)\
     elseif e == \"term_resize\" then\
       if not monSide then relayout() end\
     else\
+      if e == \"disk\" then autoplay(ev[2]) end\
+      if e == \"file_transfer\" then\
+        if focus and focus.app == \"terminal\" then resume(focus, ev) return end -- CraftOS's import program wants it\
+        -- Files dropped on the window go to My Documents; a name already there gets a number.\
+        local names = {}\
+        for _, file in ipairs(ev[2].getFiles()) do\
+          local name = fs.getName(file.getName())\
+          local path, n = home .. \"/Documents/\" .. name, 1\
+          while fs.exists(path) do n = n + 1 path = home .. \"/Documents/\" .. name .. \".\" .. n end\
+          local h = fs.open(path, \"wb\")\
+          if h then\
+            local ok = pcall(function() while true do local c = file.read(8192) if not c then break end h.write(c) end end)\
+            h.close()\
+            if ok then names[#names + 1] = fs.getName(path) end\
+          end\
+          file.close()\
+        end\
+        notify(#names > 0 and \"Saved to My Documents\" or \"Upload failed\", #names > 0 and table.concat(names, \", \") or \"No space left on this computer\", \"documents\")\
+        return\
+      end\
       if e == \"timer\" and ev[2] == o.clock then\
         o.clock = os.startTimer(1)\
         if os.date(\"%H:%M\") ~= o.shown then o.shown, dirty = os.date(\"%H:%M\"), true end\
@@ -4257,16 +5163,26 @@ local function run(o)\
     setTitle = function(t) if current then current.title = t end end,\
     settingsChanged = function() os.queueEvent(\"pogos_settings\") end,\
     lock = function() locked = { text = \"\" } dirty = true end,\
+    -- Task Manager: { id, title, bg, min, app } for each process, oldest first; end or show one.\
+    tasks = function()\
+      local out = {}\
+      for _, p in ipairs(procs) do out[#out + 1] = { id = p.id, title = p.title, bg = p.bg, min = p.min, app = p.app, focus = p == focus } end\
+      table.sort(out, function(a, b) return a.id < b.id end)\
+      return out\
+    end,\
+    endTask = function(id) local p = byId(id) if p and not p.bg then remove(p) return true end return false end,\
+    switchTo = function(id) local p = byId(id) if p and not p.bg then setFocus(p) dirty = true return true end return false end,\
     safe = o.safe,\
   }\
-  pogos.net = makeNet(notify)\
+  pogos.net = o.net or makeNet(notify) -- o.net: boot's, shared by every logged-on desktop\
   _G.pogos = pogos\
   if not o.shell.path():find(\"/pogos/bin\", 1, true) then o.shell.setPath(o.shell.path() .. \":/pogos/bin\") end\
 \
   buildDesk()\
   if o.safe and not o.network then pogos.net.status = \"off in Safe Mode\"\
-  else spawn({ title = \"pognet\", bg = true }, pogos.net.run) end\
+  elseif not o.net then spawn({ title = \"pognet\", bg = true }, pogos.net.run) end\
   if not o.safe then spawn({ title = \"update\", bg = true }, require(\"pogos.update\").background, notify) end\
+  if not o.safe then spawn({ title = \"backup\", bg = true }, require(\"pogos.backup\").background, notify) end\
   o.clock = os.startTimer(1)\
   if o.safe then notify(\"Safe Mode\", \"PogOS is running in Safe Mode. Autostart programs were skipped.\", \"control\")\
   else for _, id in ipairs(settings.get(\"pogos.autostart\", {})) do launch(id) end end\
@@ -4624,6 +5540,7 @@ term.setCursorPos(1, 1)\
 --   pogfiles put <file> [name]\
 --   pogfiles get <name> [file]\
 --   pogfiles rm <name>\
+--   pogfiles plans              storage plans; pogfiles buy <plan> pays for one from your bank\
 local net = require(\"pog.net\")\
 local rpc = require(\"pog.rpc\")\
 local box = require(\"pog.box\")\
@@ -4643,7 +5560,20 @@ if not cmd then\
   local r = call({ op = \"list\" })\
   if not r then return end\
   for _, f in ipairs(r.files) do print(f.name, f.size) end\
-  print((\"%d of %d KB used\"):format(math.ceil(r.used / 1024), r.quota / 1024))\
+  print((\"%d of %d KB used, %s plan%s\"):format(math.ceil(r.used / 1024), r.quota / 1024, r.plan or \"free\",\
+    r.expires and os.date(\" until %Y-%m-%d\", math.floor(r.expires / 1000)) or \"\"))\
+elseif cmd == \"plans\" or cmd == \"buy\" and a then\
+  local r = call({ op = \"plans\" })\
+  if not r then return end\
+  for _, p in ipairs(r.plans) do\
+    if cmd == \"plans\" then print((\"%s%s: %d KB, %s\"):format(p.id, p.id == r.current and \"*\" or \"\", p.quota / 1024,\
+      p.price > 0 and p.price .. \" pog per \" .. p.days .. \" days\" or \"free\"))\
+    elseif p.id == a and p.price > 0 then\
+      local ok, err = rpc.call(s, net.service(\"bank\"), { op = \"pay\", to = FILES, amount = p.price, memo = \"plan:\" .. p.id }, 10)\
+      return print(ok and (\"paid %d pog: %s plan for %d days\"):format(p.price, p.name, p.days) or \"failed: \" .. err)\
+    end\
+  end\
+  if cmd == \"buy\" then print(\"no plan to buy called \" .. a) end\
 elseif cmd == \"put\" and a then\
   local f = fs.open(shell and shell.resolve(a) or a, \"r\")\
   if not f then return print(\"no such file: \" .. a) end\
@@ -4664,7 +5594,7 @@ elseif cmd == \"get\" and a then\
 elseif cmd == \"rm\" and a then\
   if call({ op = \"del\", name = a }) then print(\"removed \" .. a) end\
 else\
-  print(\"usage: pogfiles [put <file> [name] | get <name> [file] | rm <name>]\")\
+  print(\"usage: pogfiles [put <file> [name] | get <name> [file] | rm <name> | plans | buy <plan>]\")\
 end\
 ",
 ["pogos/bin/pogget.lua"] = "package.path = \"/?.lua;\" .. package.path -- pogget: apps from PogApps (apps.dc.pognet), and updates for everything installed, pognet included.\
@@ -5271,7 +6201,7 @@ term.setBackgroundColour(colours.black)\
 term.clear()\
 term.setCursorPos(1, 1)\
 ",
-["pogos/files.txt"] = "build 2026-12-21 13:41\
+["pogos/files.txt"] = "build 2026-12-21 16:23\
 pog/box.lua f6b24f55cbd42722c34e41a6b0f20004d14b9efadca3589fed5a68e7a183b22a\
 pog/chacha20.lua a334b89415809e80d4bf56589c07dbb7804662516400a8f80c5b493d4a2e0ebd\
 pog/client.lua e94c416e98f82d3c2e65f79ab030bc106cd4f502593aa9a230c0910a8ecdf670\
@@ -5280,30 +6210,34 @@ pog/e2e.lua e1d999f673b696d5ffb07649ecf240c8d23f0317f3e063cf8b039757acad07a9\
 pog/net.lua 366ae24d2f4e5a415f32f3cbfb627f6466b34cb24d9a6733dfd20faa86c8157f\
 pogos/apps/about.lua 412a655882a1a173df5132c64d6510cc1a6acfead27e69f0cb78fd5d4f28aa13\
 pogos/apps/bank.lua b9174102b29e4f297e623b7a72a02d123f627adc6f702d344fefcab80b7d5842\
-pogos/apps/cloud.lua a542c8c6afc1ceb77eed028a3edd12e1d26450f978fb0c57a5df23098eeb73e3\
-pogos/apps/control.lua de57720f56fb3c34655dbe8e97369cd82c0b8869fb39da0d0d2135e4db201833\
-pogos/apps/explorer.lua 348b10d1252dc274aa05d39f5d7767f895d0013e9049a54c6bcf7914f0515950\
-pogos/apps/files.lua de7198ce5e6aadcaf9128cc442d061c2872e1f482daa068303f262466912c437\
-pogos/apps/mail.lua 91702d32715039180851ea706cc6a9900eb3c600b65ef44a0eba2eb0adecdc52\
+pogos/apps/cloud.lua 74bfdfd569f938a1a5aea4d06277374c36cc26bf24610dabbb7d8a37b6564da4\
+pogos/apps/control.lua 97315c6b8d27e793a1d6325d4c107a0197553e7826cbd992002a0913c0889d99\
+pogos/apps/explorer.lua bd0fbe3a999c5253d682f4c803f226364e0ca0cc4abfec8f07d1cdb2d7939c4d\
+pogos/apps/files.lua b15533493dacab913e23354d44bf2c6cb343fa60b8cb444d334fc86577a9e836\
+pogos/apps/mail.lua 3e28232d37cdd10bfb65a0a59a512fb735a23896418798d35a37b7407d16086a\
+pogos/apps/media.lua 1a4bb6d2415186e7bb1d07e87d78c65ee256872d3321de39a1a748c38fec4010\
 pogos/apps/messenger.lua 214828bdbfd76a1189630499438bed12f2317612c44d7dd3e71147173db63d20\
 pogos/apps/network.lua 69c8f417881eb9d73b8e51a21fc01e0c8c0fa9a1c9791fca6dc1231a8a4c2aa4\
+pogos/apps/notepad.lua 116b4eaf13ef3bd76743007e0d3e450f0b60500ca67b2912e18fb462074b82fc\
 pogos/apps/server.lua a8aa4609a5098d4acbdb8d016a686d6463fb1cbb1b4ad13be354fd1de4268187\
-pogos/apps/store.lua 00b504bc88101dc3a4e5470bc71f3f637705e42a03e33fa20d293cd0efd45718\
-pogos/apps/update.lua d5710b3dcdd7dde2113d4dd912e59d0d4b2993bad8a68e7f72dc1baecf35d5d9\
-pogos/boot.lua c4b5a5aabbd0f115adfba012588b14988a59fdc65f970cdf4cc76a3262a2e76f\
-pogos/netd.lua ea9facbb86d64bdaca38e93a5866be4c19ea2c6cf7d45b6fa6b1f8046379735a\
-pogos/phone.lua b9b11e6dba4d077cf7d355c8afd8db064e63af51324563cea402aaee91626745\
-pogos/setup.lua 5d93e1a6f5301ec1c2f91359e988fcb4be83e0dff7cc50387e04640249bc0ac6\
-pogos/ui.lua 2f2a11b13979a73e3bfa3b67f92732a28da249303453988b684d9c04c7f67431\
-pogos/update.lua c69a89e7210df267f2c634f95fbc6e2bdd3cfd01e8e1187cb840022d7b5fda84\
-pogos/wm.lua 44035a2d2e48f167e64a629df79f2fe87a8141818350c07cf52b515acd8e45f3\
+pogos/apps/store.lua aaca4e24f58a364a925832007e123010ca00e689bbe250ebc00c83aa6735b45c\
+pogos/apps/taskmgr.lua 90e7ca7e5e075c789672ee423be6b3eeeea3d20b401d7a74ed5fac04809a5767\
+pogos/apps/update.lua 09dc732ba5b9d329a80e1496ee0d74c6676cf0052258cc31a27cf4c8cb9444be\
+pogos/backup.lua eb07d9d53b32f18f6d556f175ed0b2497d81ba88d44d18b8baaebbe295d9fcfd\
+pogos/boot.lua c672cb9e0913a6e745f5d2740732a9399eff7516127ee76566594a7ff84a2382\
+pogos/netd.lua 7914a66a48bc6cdf64d7a99b6cceef1d11514cc802c8e903fec626f04be080cc\
+pogos/phone.lua 0bdd6d8ae84d19531245428f7e8887eb9475d5d22bc28925b0ce43329afaebd7\
+pogos/setup.lua 2714470fa464cff094f3119b22f13e099b37087d4e446a1b522dfbac804aba1c\
+pogos/ui.lua c1e68c1095950e940a98458f9b64f67269f0a95bcfeff496b269a5174dc7ea93\
+pogos/update.lua 98eafd5f519e3ef4bde90e73afa8c475be334ad15fc58be4cc12eb8b15cd91fd\
+pogos/wm.lua 4b0b8672ecfb1e203b55bf5cdaf7a4e850f9ce18f176f352c6a87d703a71e853\
 pog/page.lua 5970b1a1ba3d31c577648baef1ad364e4c09039c85d6be871bcb87d931346682\
 pog/rpc.lua fc1cb7352a5cb02b02c4a9b66cee86c209b8b0a2545c2aea73c7c268e501633c\
 pog/sha256.lua 03e71702708462e97eca3d2b529d980b8773fd37d1c3644a7604a7ceea844f9f\
 pogos/bin/pogbank.lua 5ac1c444c8abbeee8160c81ba3894658b0c00caff8a518dfa1253322be8b12c1\
 pogos/bin/pogbench.lua 29777f7e4f3694eb905422a82341b71e2d9e861fd914ab356cdf44769f5b3bb1\
 pogos/bin/pogchat.lua 7ec651177518bf5e14bfd4ea0974fe407cadba09d2a67c64a2bff8a9f2b61576\
-pogos/bin/pogfiles.lua 4331785c326a04f17c6cd63681831ed8893ebbeee9e509537b6694cab1d5511d\
+pogos/bin/pogfiles.lua a689bd61b23b444cff9ea402b4accdf44bf7f894bcc4e9a6020bab2d1b77eff5\
 pogos/bin/pogget.lua 4287342ff83d717526f81b956e60ad5f1180aa9b649308c791db7e3518f5d22b\
 pogos/bin/pogmail.lua b1ca11435a3128f89cdfcb5ce52364227ce49b3593b24118e70e0d625027d4a0\
 pogos/bin/pogping.lua f8a8ac4ba311a1134d7bde102312fdb799b81edc9f5eaa41527b1dd7b10dd431\
@@ -5391,8 +6325,8 @@ if files then
   screen("PogOS Licensing Agreement", "PogOS is free software from Pog Software, made for pognet.\n\n"
     .. "1. You may copy, share and change PogOS.\n2. PogOS comes with no warranty. If it eats your files, the Recycle Bin is in /.trash.\n"
     .. "3. Setup replaces /startup.lua. Your old one is kept as /startup.lua.bak.\n4. Be nice on pognet.",
-    "F8=I agree  ESC=I do not agree")
-  if waitKey(keys.f8, keys.escape) == keys.escape then return quit() end
+    "F8=I agree  F3=I do not agree")
+  if waitKey(keys.f8, keys.f3) == keys.f3 then return quit() end
 
   local y = screen("PogOS Setup", "The following shows the disk on this computer.\n\nSetup needs " .. math.ceil(need / 1024) .. " KB.",
     "ENTER=Install  F3=Quit")
