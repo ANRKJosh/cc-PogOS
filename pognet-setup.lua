@@ -775,29 +775,60 @@ end\
 ["pogmail.lua"] = "local net = require(\"pog.net\")\
 local rpc = require(\"pog.rpc\")\
 local e2e = require(\"pog.e2e\")\
+local page = require(\"pog.page\")\
 local s = assert(require(\"pog.client\").connect())\
-local MAIL = net.service(\"mail\")\
+local HOME, ME = net.service(\"mail\"), net.account(s.name)\
+local ADDRS = settings.get(\"pog.mail.addrs\", {})\
 local cmd, a = ...\
-local function call(req)\
-local r, err = rpc.call(s, MAIL, req)\
+local function domain(addr) return tostring(addr):match(\"^[^@]+@(.+)$\") end\
+local function server(addr) local d = domain(addr) if d then return page.alias(s, d) end return HOME end\
+local function call(dst, req)\
+if not dst then return print(\"failed: no such mail domain\") end\
+local r, err = rpc.call(s, dst, req)\
 if not r then print(\"failed: \" .. err) end\
 return r\
 end\
-if not cmd then\
-local r = call({ op = \"list\" })\
-if r and #r.mail == 0 then print(\"no mail\") end\
-for _, m in ipairs(r and r.mail or {}) do\
-print((\"%d  %s  %s\"):format(m.id, m.from, m.sealed and \"(encrypted: pogmail read \" .. m.id .. \")\" or m.subject))\
+local function servers()\
+local out, seen = { { HOME, \"\" } }, { [HOME] = true }\
+for _, x in ipairs(ADDRS) do\
+local h = server(x)\
+if h and not seen[h] then seen[h] = true out[#out + 1] = { h, \"@\" .. domain(x) } end\
 end\
-elseif cmd == \"read\" and tonumber(a) then\
-local r = call({ op = \"read\", mid = tonumber(a) })\
+return out\
+end\
+local function remember(addr, keep)\
+local out = {}\
+for _, x in ipairs(ADDRS) do if x ~= addr then out[#out + 1] = x end end\
+if keep then out[#out + 1] = addr end\
+settings.set(\"pog.mail.addrs\", out)\
+settings.save()\
+end\
+local function at(n)\
+local mid, d = tostring(n):match(\"^(%d+)@?(.*)$\")\
+return d == \"\" and HOME or d and page.alias(s, d), tonumber(mid)\
+end\
+if not cmd then\
+local any = false\
+for _, x in ipairs(servers()) do\
+local r = call(x[1], { op = \"list\" })\
+for _, m in ipairs(r and r.mail or {}) do\
+any = true\
+print((\"%s  %s  %s%s\"):format(m.id .. x[2], m.from, m.sealed and \"(encrypted: pogmail read \" .. m.id .. x[2] .. \")\" or m.subject,\
+m.to and m.to ~= ME and \" (to \" .. m.to .. \")\" or \"\"))\
+end\
+end\
+if not any then print(\"no mail\") end\
+elseif cmd == \"read\" and a then\
+local dst, mid = at(a)\
+local r = mid and call(dst, { op = \"read\", mid = mid })\
 if not r then return end\
 local m = r.mail\
 if m.env then\
 local from, data = e2e.open(m.env)\
 if not from then return print(\"can't decrypt (wrong pog.e2e key on this computer?)\") end\
-if from ~= m.from then print(\"WARNING: sealed by \" .. from .. \" but sent from \" .. m.from) end\
-print(\"From: \" .. from .. \"  (end-to-end encrypted)\")\
+local by = m.acct or m.from\
+if from ~= by then print(\"WARNING: sealed by \" .. from .. \" but sent by \" .. by) end\
+print(\"From: \" .. m.from .. (m.from ~= from and \" (\" .. from .. \")\" or \"\") .. \"  (end-to-end encrypted)\")\
 print(\"Subject: \" .. tostring(data.subject))\
 print(tostring(data.body))\
 else\
@@ -805,23 +836,42 @@ print(\"From: \" .. m.from .. \"  (not end-to-end encrypted)\")\
 print(\"Subject: \" .. m.subject)\
 print(m.body)\
 end\
-elseif cmd == \"send\" and net.account(a) then\
+elseif cmd == \"send\" and a and (domain(a) or net.account(a)) then\
+local to = domain(a) and a or net.account(a)\
+local from = settings.get(\"pog.mail.from\")\
 local subject = table.concat({ select(3, ...) }, \" \")\
-print(\"Message to \" .. net.account(a) .. \", end with a line holding just \\\".\\\":\")\
+print(\"Message to \" .. to .. \", end with a line holding just \\\".\\\":\")\
 local lines = {}\
 while true do local l = read() if l == \".\" then break end lines[#lines + 1] = l end\
 local data = { subject = subject, body = table.concat(lines, \"\\n\") }\
-local env, why = e2e.seal(s, a, data)\
-local req = { op = \"send\", to = a, env = env }\
+local who = domain(to) and call(server(to), { op = \"owner\", addr = to })\
+if domain(to) and not who then return end\
+local env, why = e2e.seal(s, who and who.account or to, data)\
+local req = { op = \"send\", to = to, from = from, env = env }\
 if not env then\
 print(\"not end-to-end encrypted: \" .. why)\
 req.subject, req.body = data.subject, data.body\
 end\
-if call(req) then print(\"sent\" .. (env and \", end-to-end encrypted\" or \"\")) end\
-elseif cmd == \"del\" and tonumber(a) then\
-if call({ op = \"del\", mid = tonumber(a) }) then print(\"deleted\") end\
+local r = call(server(from), req)\
+if r then print((r.queued and \"on its way\" or \"sent\") .. (env and \", end-to-end encrypted\" or \"\")) end\
+elseif cmd == \"del\" and a then\
+local dst, mid = at(a)\
+if mid and call(dst, { op = \"del\", mid = mid }) then print(\"deleted\") end\
+elseif cmd == \"addrs\" then\
+for _, x in ipairs(servers()) do\
+local r = call(x[1], { op = \"mine\" })\
+for _, ad in ipairs(r and r.addrs or {}) do print(ad .. (ad == (settings.get(\"pog.mail.from\") or ME) and \"  (sending from)\" or \"\")) end\
+end\
+elseif cmd == \"add\" and domain(a) then\
+if call(server(a), { op = \"register\", addr = a }) then remember(a, true) print(a .. \" is yours\") end\
+elseif cmd == \"drop\" and domain(a) then\
+if call(server(a), { op = \"drop\", addr = a }) then remember(a, false) print(\"deleted \" .. a) end\
+elseif cmd == \"from\" and a then\
+settings.set(\"pog.mail.from\", a ~= \"me\" and a or nil)\
+settings.save()\
+print(\"sending from \" .. (a ~= \"me\" and a or ME))\
 else\
-print(\"usage: pogmail [read <n> | send <to> [subject] | del <n>]\")\
+print(\"usage: pogmail [read <n> | send <to> [subject] | del <n> | addrs | add <name@domain> | drop <name@domain> | from <address|me>]\")\
 end\
 ",
 ["pogfiles.lua"] = "local net = require(\"pog.net\")\
@@ -1450,49 +1500,245 @@ if settings.get(\"pog.bank.in\") then parallel.waitForAny(server, kiosk) else se
 ",
 ["pogmaild.lua"] = "local net = require(\"pog.net\")\
 local db = require(\"pog.db\")\
-local DB, KEEP, MAX = \"/pog/mail.db\", 50, 12 * 1024\
+local rpc = require(\"pog.rpc\")\
+local page = require(\"pog.page\")\
+local sha = require(\"pog.sha256\")\
+local DB, KEEP, MAX, DAY = \"/pog/mail.db\", 50, 12 * 1024, 86400000\
 local s = assert(require(\"pog.client\").connect({ host = \"mail\" }))\
+local HOME, REG, BANK = net.service(\"mail\"), net.service(\"registry\"), net.service(\"bank\")\
+local home = s.name == HOME\
+local DOMAINS = settings.get(\"pog.mail.domains\", home and { \"pogmail\" } or {})\
+if type(DOMAINS) == \"string\" then\
+local l = {} for d in DOMAINS:gmatch(\"[^%s,]+\") do l[#l + 1] = d end DOMAINS = l\
+end\
+local FREE, PRICE = settings.get(\"pog.mail.free\", 1), settings.get(\"pog.mail.price\", 2)\
+local mine = {}\
+for _, d in ipairs(DOMAINS) do\
+mine[d] = true\
+local ok, err = rpc.call(s, REG, { op = \"setAlias\", name = d, to = s.name })\
+print(ok and (\"domain \" .. d) or (\"can't claim domain \" .. d .. \": \" .. tostring(err)))\
+end\
 print(\"mail up as \" .. s.name)\
-local function mailbox(src, f)\
-return db.update(DB, function(t)\
-t.boxes, t.n = t.boxes or {}, t.n or 0\
-local acct = net.account(src)\
-t.boxes[acct] = t.boxes[acct] or {}\
-return f(t.boxes[acct], t)\
+local function norm(t)\
+t.addrs, t.boxes, t.out, t.n = t.addrs or {}, t.boxes or {}, t.out or {}, t.n or 0\
+t.secret = t.secret or require(\"pog.box\").random()\
+return t\
+end\
+local function load(f) return db.update(DB, function(t) return f(norm(t)) end) end\
+load(function() end)\
+local function split(addr)\
+local n, d = tostring(addr):match(\"^([^@]+)@([^@]+)$\")\
+if net.label(n) and net.label(d) then return n, d end\
+end\
+local function valid(addr) return split(addr) ~= nil or (type(addr) == \"string\" and net.account(addr) == addr) end\
+local function owner(t, addr)\
+if t.addrs[addr] then return t.addrs[addr] end\
+if home and valid(addr) and not split(addr) then return addr end\
+end\
+local function letter(from, acct, r)\
+local m = { from = from, acct = acct, at = os.epoch(\"utc\"), env = r.env,\
+subject = r.env == nil and tostring(r.subject or \"\"):sub(1, 80) or nil, body = r.env == nil and tostring(r.body or \"\") or nil }\
+if #textutils.serialize(m) > MAX then error(\"message too big\", 0) end\
+return m\
+end\
+local function deliver(t, to, m)\
+local b = t.boxes[to] or {}\
+if #b >= KEEP then error(to .. \"'s mailbox is full\", 0) end\
+t.n = t.n + 1\
+m.id, m.to = t.n, to\
+b[#b + 1] = m\
+t.boxes[to] = b\
+print((\"mail %s -> %s\"):format(m.from, to))\
+end\
+local function bounce(t, q, why)\
+print(\"bounced \" .. q.msg.from .. \" -> \" .. q.to .. \": \" .. why)\
+pcall(deliver, t, q.msg.from, letter(s.name, net.account(s.name), { subject = \"Not delivered to \" .. q.to, body = why }))\
+end\
+local function each(t, acct, f)\
+for addr, b in pairs(t.boxes) do\
+if owner(t, addr) == acct then for i, m in ipairs(b) do if f(i, addr, m) then return end end end\
+end\
+end\
+local function find(t, acct, mid)\
+local hit\
+each(t, acct, function(i, addr, m) if m.id == mid then hit = { i, addr, m } return true end end)\
+if not hit then error(\"no such mail\", 0) end\
+return table.unpack(hit)\
+end\
+local function addrs(t, acct)\
+local out = home and { acct } or {}\
+for a, o in pairs(t.addrs) do if o == acct then out[#out + 1] = a end end\
+table.sort(out)\
+return out\
+end\
+local function register(acct, addr)\
+return load(function(t)\
+local _, d = split(addr)\
+if not mine[d] then error(\"pick a name@\" .. table.concat(DOMAINS, \" or name@\") .. \" address\", 0) end\
+if t.addrs[addr] == acct then return end\
+if t.addrs[addr] then error(addr .. \" is taken\", 0) end\
+if #addrs(t, acct) - (home and 1 or 0) >= FREE then\
+error((\"costs %d pog: pay %s %d with memo addr:%s\"):format(PRICE, s.name, PRICE, addr), 0)\
+end\
+t.addrs[addr] = acct\
+print(acct .. \" registered \" .. addr)\
 end)\
 end\
-local function find(mb, id) for i, m in ipairs(mb) do if m.id == id then return i, m end end end\
-require(\"pog.rpc\").serve(s, {\
-send = function(src, req)\
-local to = net.account(req.to)\
-if not to then error(\"no such address: \" .. tostring(req.to), 0) end\
-local msg = { from = net.account(src), at = os.epoch(\"utc\"), env = req.env,\
-subject = req.env == nil and tostring(req.subject or \"\"):sub(1, 80) or nil,\
-body = req.env == nil and tostring(req.body or \"\") or nil }\
-if #textutils.serialize(msg) > MAX then error(\"message too big\", 0) end\
-mailbox(to, function(mb, t)\
-if #mb >= KEEP then error(to .. \"'s mailbox is full\", 0) end\
-t.n = t.n + 1\
-msg.id = t.n\
-mb[#mb + 1] = msg\
+local function drop(acct, addr)\
+return load(function(t)\
+if t.addrs[addr] ~= acct then error(\"that address isn't yours\", 0) end\
+t.addrs[addr], t.boxes[addr] = nil, nil\
+print(acct .. \" deleted \" .. addr)\
 end)\
-print((\"mail %s -> %s\"):format(msg.from, to))\
-return { id = msg.id }\
+end\
+local hosts, asked, known, want = {}, 0, 0, true\
+local function paid(m)\
+local refund = load(function(t)\
+if m.id <= (t.lastPaid or 0) then return end\
+t.lastPaid = m.id\
+local addr = tostring(m.memo):match(\"^addr:(.*)$\")\
+local _, d = split(addr)\
+if not mine[d] or t.addrs[addr] or m.amount ~= PRICE then return m.amount end\
+t.addrs[addr] = m.from\
+print(m.from .. \" bought \" .. addr)\
+end)\
+if refund then\
+print(\"refunding \" .. refund .. \" to \" .. m.from)\
+s:send(BANK, { op = \"pay\", id = \"mail-r\" .. m.id, to = m.from, amount = refund, memo = \"mail refund #\" .. m.id })\
+end\
+end\
+local function web(src, path, q)\
+local acct = net.account(src)\
+local back = \"\\n\\n[!Back](/)\"\
+if path == \"/new\" then\
+local addr = tostring(q.name or \"\"):lower()\
+if not addr:find(\"@\", 1, true) then addr = addr .. \"@\" .. tostring(DOMAINS[1]) end\
+local ok, err = pcall(register, acct, addr)\
+if ok then return \"# Done\\n\" .. addr .. \" is yours. Read and send with pogmail or PogOS Mail.\" .. back end\
+if err:match(\"^costs\") then\
+return (\"# %s\\n> You have your free addresses. This one costs %d pog, paid once.\\n\\n[!Pay %d pog](pay:%s/%d/addr:%s)%s\")\
+:format(addr, PRICE, PRICE, s.name, PRICE, addr, back)\
+end\
+return \"# Can't register that\\n\" .. err .. back\
+elseif path == \"/del\" then\
+local addr = tostring(q.addr)\
+local ok = sha.hmac(norm(db.load(DB)).secret, acct .. \" \" .. addr)\
+if q.ok ~= ok then return (\"# Delete %s?\\nIts mail goes too.\\n\\n[!Delete it](/del?addr=%s&ok=%s)%s\"):format(addr, addr, ok, back) end\
+local done, err = pcall(drop, acct, addr)\
+return (done and \"# Deleted\\n\" .. addr .. \" is gone.\" or \"# Can't delete that\\n\" .. err) .. back\
+elseif path ~= \"/\" then return nil end\
+local t = norm(db.load(DB))\
+local out = { \"# Mail at \" .. table.concat(DOMAINS, \", \"),\
+(\"> Mail addresses like name@%s. %d free per account, then %d pog each.\"):format(tostring(DOMAINS[1]), FREE, PRICE),\
+\"> Read and send mail with pogmail or PogOS Mail.\", \"\", \"## Your addresses\", \"| Address | Mails | |\", \"|---|---|---|\" }\
+for _, a in ipairs(addrs(t, acct)) do\
+out[#out + 1] = (\"| %s | %d | %s |\"):format(a, #(t.boxes[a] or {}), split(a) and \"[Delete](/del?addr=\" .. a .. \")\" or \"~yours always~\")\
+end\
+out[#out + 1] = \"\"\
+out[#out + 1] = \"[!?New address](/new?name=) ~type a name~\"\
+return table.concat(out, \"\\n\")\
+end\
+local function serve() rpc.serve(s, {\
+send = function(src, req)\
+local acct = net.account(src)\
+local from, to = req.from or acct, req.to\
+if not valid(to) then error(\"no such address: \" .. tostring(to), 0) end\
+local m = letter(from, acct, req)\
+return load(function(t)\
+if owner(t, from) ~= acct then error(\"you can't send from \" .. tostring(from) .. \" here\", 0) end\
+if owner(t, to) then deliver(t, to, m) return { id = m.id } end\
+local _, d = split(to)\
+if mine[d] or (home and not d) then error(\"no such address: \" .. to, 0) end\
+t.n = t.n + 1\
+t.out[#t.out + 1] = { n = t.n, to = to, msg = m, since = os.epoch(\"utc\"), next = 0 }\
+return { queued = true }\
+end)\
+end,\
+relay = function(src, req)\
+local r = type(req.msg) == \"table\" and req.msg or {}\
+local _, d = split(r.from)\
+local ok = d and hosts[d] == src or not d and valid(r.from) and src == HOME and r.acct == r.from\
+if not ok then want = true error(\"retry: can't check \" .. tostring(r.from) .. \" yet\", 0) end\
+local m = letter(r.from, tostring(r.acct), r)\
+load(function(t) if not owner(t, req.to) then error(\"no such address: \" .. tostring(req.to), 0) end deliver(t, req.to, m) end)\
 end,\
 list = function(src)\
-return mailbox(src, function(mb)\
 local out = {}\
-for i, m in ipairs(mb) do out[i] = { id = m.id, from = m.from, at = m.at, subject = m.subject, sealed = m.env ~= nil } end\
-return { mail = out }\
+each(norm(db.load(DB)), net.account(src), function(_, to, m)\
+out[#out + 1] = { id = m.id, to = to, from = m.from, acct = m.acct, at = m.at, subject = m.subject, sealed = m.env ~= nil }\
 end)\
+table.sort(out, function(a, b) return a.id < b.id end)\
+return { mail = out }\
 end,\
-read = function(src, req)\
-return mailbox(src, function(mb) local _, m = find(mb, req.mid) if not m then error(\"no such mail\", 0) end return { mail = m } end)\
-end,\
+read = function(src, req) local _, _, m = find(norm(db.load(DB)), net.account(src), req.mid) return { mail = m } end,\
 del = function(src, req)\
-return mailbox(src, function(mb) local i = find(mb, req.mid) if not i then error(\"no such mail\", 0) end table.remove(mb, i) end)\
+load(function(t) local i, addr = find(t, net.account(src), req.mid) table.remove(t.boxes[addr], i) end)\
 end,\
-})\
+mine = function(src)\
+return { addrs = addrs(norm(db.load(DB)), net.account(src)), domains = DOMAINS, free = FREE, price = PRICE }\
+end,\
+register = function(src, req) register(net.account(src), tostring(req.addr):lower()) end,\
+drop = function(src, req) drop(net.account(src), req.addr) end,\
+owner = function(_, req)\
+local o = owner(norm(db.load(DB)), req.addr)\
+if not o then error(\"no such address: \" .. tostring(req.addr), 0) end\
+return { account = o }\
+end,\
+}, function(src, data)\
+if type(data) ~= \"table\" then return end\
+if src == REG and data.re == \"mail-hosts\" and type(data.aliases) == \"table\" then\
+hosts, known = {}, os.epoch(\"utc\")\
+for name, x in pairs(data.aliases) do hosts[name] = (page.split(x.to)) end\
+elseif type(data.re) == \"string\" and data.re:match(\"^relay%-%d+$\") then\
+local n = tonumber(data.re:match(\"%d+$\"))\
+load(function(t)\
+for i, q in ipairs(t.out) do\
+if q.n == n and q.host == src then\
+if not data.err then table.remove(t.out, i) print(\"relayed \" .. q.msg.from .. \" -> \" .. q.to)\
+elseif not data.err:match(\"^retry: \") then table.remove(t.out, i) bounce(t, q, data.err) end\
+return\
+end\
+end\
+end)\
+elseif data.pogweb == \"get\" then\
+local path, qs = tostring(data.path or \"/\"):match(\"^([^?]*)%??(.*)$\")\
+local body = web(src, path, page.query(qs))\
+s:send(src, { pogweb = \"page\", path = data.path, status = body and 200 or 404, body = body or \"# Not found\" })\
+elseif src == BANK and data.bank == \"paid\" and data.to == s.name and type(data.id) == \"number\" and type(data.amount) == \"number\" then\
+paid(data)\
+end\
+end) end\
+local function relay()\
+while true do\
+local now = os.epoch(\"utc\")\
+if want and now - asked > 10000 or now - asked > 300000 then\
+s:send(REG, { op = \"aliases\", id = \"mail-hosts\" })\
+asked, want = now, false\
+end\
+local due = false\
+for _, q in ipairs(norm(db.load(DB)).out) do due = due or q.next <= now end\
+local sends = {}\
+if due then load(function(t)\
+for i = #t.out, 1, -1 do\
+local q = t.out[i]\
+local _, d = split(q.to)\
+local host = d and hosts[d] or not d and HOME\
+if q.next > now then\
+elseif now - q.since > DAY then table.remove(t.out, i) bounce(t, q, \"no answer from \" .. tostring(host) .. \" for a day\")\
+elseif not host and known > q.since then table.remove(t.out, i) bounce(t, q, \"no such domain: \" .. d)\
+elseif not host then want = true\
+else\
+q.host, q.tries = host, (q.tries or 0) + 1\
+q.next = now + math.min(600000, 5000 * 2 ^ q.tries)\
+sends[#sends + 1] = { host, { op = \"relay\", id = \"relay-\" .. q.n, to = q.to, msg = q.msg } }\
+end\
+end\
+end) end\
+for _, x in ipairs(sends) do s:send(x[1], x[2]) end\
+sleep(2)\
+end\
+end\
+parallel.waitForAny(serve, relay)\
 ",
 ["pogfilesd.lua"] = "local net = require(\"pog.net\")\
 local db = require(\"pog.db\")\
