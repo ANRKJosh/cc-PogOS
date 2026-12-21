@@ -1575,19 +1575,32 @@ while true do\
   end\
 end\
 ",
-["pogos/apps/media.lua"] = "-- Media Player: music discs in disk drives, and .dfpwm sound files (from Documents) through a speaker.\
+["pogos/apps/media.lua"] = "-- Media Player: music discs, .dfpwm sound files (from Documents) and YouTube (search or paste a link).\
 --   media.lua [drive side | file path]\
+-- YouTube audio comes from terreng's ipod backend (third party; the same one Minux's musicstream uses).\
+-- Songs are kept whole in memory, so pause, seek and resync restart the speakers mid-song.\
 local dfpwm = require(\"cc.audio.dfpwm\")\
 local ui = pogos.ui\
 local root = term.current()\
 local DOCS = pogos.home .. \"/Documents\"\
+local API = \"https://ipod-2to6magyna-uc.a.run.app/?v=2.1&\"\
+local CHUNK, RATE = 16 * 1024, 6000 -- DFPWM bytes per playAudio (2.7 s); bytes per second (48 kHz, 1 bit)\
+local LOOPS = { off = \"all\", all = \"one\", one = \"off\" }\
 local arg = ...\
 \
-local items, sel, top, msg = {}, nil, 0, nil\
-local playing -- { side } for a disc; { path, f, dec, sp, buf } for a file\
+local views = { { items = {} } } -- library, then search results / an opened playlist on top\
+local sel, top, msg, query = nil, 0, nil, nil\
+local vol, loop = settings.get(\"pogos.mediaVolume\", 4), \"off\" -- vol in quarters: 4 = speaker volume 1.0\
+local np -- now playing: { q, i, it } + side (disc) or data, at, t0, held (paused at), wait (timer), sent, dec, dbuf\
+local spk, reqs, songs, b = {}, {}, {}, {}\
+\
+local function key(it) return it and (it.side or it.path or it.id or it.name) end\
+local function now() return os.epoch(\"utc\") / 1000 end\
+local function fmt(s) s = math.floor(s) return (\"%d:%02d\"):format(math.floor(s / 60), s % 60) end\
+local function clean(s) return tostring(s or \"\"):gsub(\"\\194\\183\", \"-\"):gsub(\"[\\192-\\255][\\128-\\191]*\", \"?\") end\
 \
 local function scan()\
-  items = {}\
+  local items = {}\
   for _, side in ipairs(peripheral.getNames()) do\
     if peripheral.getType(side) == \"drive\" and disk.hasAudio(side) then\
       items[#items + 1] = { side = side, name = tostring(disk.getAudioTitle(side) or \"Music disc\") .. \" (\" .. side .. \")\" }\
@@ -1601,94 +1614,330 @@ local function scan()\
     for _, it in ipairs(items) do if it.path == arg then dup = true end end\
     if not dup then items[#items + 1] = { path = arg, name = fs.getName(arg) } end\
   end\
+  views[1].items = items\
+end\
+\
+local function speakers()\
+  spk = {}\
+  for _, n in ipairs(peripheral.getNames()) do\
+    if peripheral.getType(n) == \"speaker\" then spk[n] = peripheral.wrap(n) end\
+  end\
+end\
+\
+-- Async GET; cb(body) or cb(nil, error). Answers arrive as http_success / http_failure in handle().\
+local function fetch(url, cb)\
+  if not http then return cb(nil, \"HTTP is turned off on this server\") end\
+  reqs[url] = cb\
+  local ok, e = http.request({ url = url, binary = true })\
+  if not ok then reqs[url] = nil cb(nil, e or \"bad address\") end\
+end\
+\
+-- A song's DFPWM bytes: cb(data) or cb(nil, error). YouTube songs are kept for the current and next track only.\
+local function audio(it, cb)\
+  if it.path then\
+    local f = fs.open(it.path, \"rb\")\
+    if not f then return cb(nil, \"can't open it\") end\
+    local d = f.readAll() f.close()\
+    return cb(d)\
+  end\
+  local s = songs[it.id]\
+  if s and s.data then return cb(s.data) end\
+  if s then s.wait[#s.wait + 1] = cb return end\
+  s = { wait = { cb } }\
+  songs[it.id] = s\
+  fetch(API .. \"id=\" .. textutils.urlEncode(it.id), function(d, e)\
+    if d and #d > 0 then s.data = d else d, e, songs[it.id] = nil, e or \"no audio\", nil end\
+    for _, f in ipairs(s.wait) do f(d, e) end\
+  end)\
+end\
+\
+-- Byte offset being heard right now (an estimate: the speaker keeps no position).\
+local function pos()\
+  if np.held then return np.held end\
+  if np.wait then return np.at end\
+  return math.min(np.at + math.max(0, now() - np.t0) * RATE, #np.data)\
+end\
+\
+-- (Re)start every speaker at byte off, in step. stop() only takes effect on the next server tick and\
+-- throws away anything queued before it, so the first chunk waits for the \"wait\" timer.\
+local function start(off)\
+  for _, s in pairs(spk) do s.stop() end\
+  np.at, np.t0, np.held, np.wait = off, now() + 0.1, nil, os.startTimer(0.1)\
 end\
 \
 local function stop()\
-  if not playing then return end\
-  if playing.side then disk.stopAudio(playing.side)\
-  else playing.f.close() playing.sp.stop() end\
-  playing = nil\
+  if np and np.side then disk.stopAudio(np.side) end\
+  if np and np.data then for _, s in pairs(spk) do s.stop() end end\
+  np = nil\
 end\
 \
--- Keep the speaker's buffer full: called on start and on each speaker_audio_empty.\
-local function pump()\
-  while playing and playing.f do\
-    if not playing.buf then\
-      local chunk = playing.f.read(16 * 1024)\
-      if not chunk then local n = playing.name stop() msg = \"Finished \" .. n return end\
-      playing.buf = playing.dec(chunk)\
+-- Next playable index in queue q after i (discs have no end event, playlists open instead).\
+local function nextIndex(q, i, skip)\
+  if loop == \"one\" and not skip then return i end\
+  for _ = 1, #q do\
+    i = i + 1\
+    if i > #q then\
+      if loop == \"off\" then return nil end\
+      i = 1\
     end\
-    if not playing.sp.playAudio(playing.buf) then return end\
-    playing.buf = nil\
+    if q[i].id or q[i].path then return i end\
   end\
 end\
 \
-local function play(it)\
-  stop()\
-  if it.side then\
-    disk.playAudio(it.side)\
-    playing = { side = it.side, name = it.name }\
+local play\
+\
+-- Last chunk is queued: line up the next song right behind it, or let the tail play out.\
+local function finished()\
+  if np.done then return end\
+  np.done = true\
+  local ni = nextIndex(np.q, np.i)\
+  if ni then play(np.q, ni, np.t0 + (#np.data - np.at) / RATE) end\
+end\
+\
+-- Keep every speaker's buffer full. A speaker that refuses a chunk keeps its place and gets it again on\
+-- its next speaker_audio_empty, so with several speakers none of them skips audio.\
+local function pump()\
+  if not np or not np.data or np.wait or np.held then return end\
+  local data, low = np.data, math.huge\
+  for n, s in pairs(spk) do\
+    local o = np.sent[n] or np.at\
+    while o <= #data do\
+      local buf = np.dbuf[o]\
+      if not buf then buf = np.dec(data:sub(o, o + CHUNK - 1)) np.dbuf[o] = buf end -- always the next chunk in order\
+      if not s.playAudio(buf, vol / 4) then break end\
+      o = o + CHUNK\
+    end\
+    np.sent[n] = o\
+    low = math.min(low, o)\
+  end\
+  for o in pairs(np.dbuf) do if o < low then np.dbuf[o] = nil end end\
+  if low > #data then finished() end\
+end\
+\
+local function begin(off)\
+  np.dec, np.dbuf, np.sent, np.done = dfpwm.make_decoder(), {}, {}, nil\
+  start(off)\
+end\
+\
+-- Play q[i]. after: the time the previous song ends, to follow it with no gap and no stop().\
+function play(q, i, after)\
+  local it = q[i]\
+  if it.list then\
+    views[#views + 1] = { title = it.name, items = it.list }\
+    sel, top = nil, 0\
+    if #it.list == 0 then msg = \"This playlist is empty\" return end\
+    return play(it.list, nextIndex(it.list, 0, true) or 1)\
+  end\
+  if not after then stop() end\
+  local me = { q = q, i = i, it = it }\
+  np, sel, msg = me, key(it), nil\
+  if it.side then disk.playAudio(it.side) me.side = it.side return end\
+  if not next(spk) then np, msg = nil, \"Attach a speaker to play this\" return end\
+  if it.id and not (songs[it.id] and songs[it.id].data) then msg = \"Loading \" .. it.name .. \"...\" end\
+  local nx = nextIndex(q, i, true)\
+  nx = nx and q[nx]\
+  for id in pairs(songs) do if id ~= it.id and id ~= (nx and nx.id) then songs[id] = nil end end\
+  audio(it, function(d, e)\
+    if np ~= me then return end\
+    if not d then np, msg = nil, \"Couldn't play \" .. it.name .. \": \" .. tostring(e) return end\
+    msg, me.data = nil, d\
+    if after then\
+      me.dec, me.dbuf, me.sent, me.at, me.t0 = dfpwm.make_decoder(), {}, {}, 1, math.max(after, now())\
+      pump()\
+    else begin(1) end\
+    if nx and nx.id then audio(nx, function() end) end -- fetch the next song while this one plays\
+  end)\
+end\
+\
+local function pause()\
+  if np.held then begin(np.held)\
   else\
-    local sp = peripheral.find(\"speaker\")\
-    if not sp then msg = \"Attach a speaker to play sound files\" return end\
-    local f = fs.open(it.path, \"rb\")\
-    if not f then msg = \"Can't open \" .. it.name return end\
-    playing = { path = it.path, name = it.name, f = f, dec = dfpwm.make_decoder(), sp = sp }\
-    pump()\
+    np.held = math.floor(pos())\
+    for _, s in pairs(spk) do s.stop() end\
   end\
-  if playing then msg = nil end\
 end\
 \
-scan()\
-for _, it in ipairs(items) do\
-  if arg and (it.side == arg or it.path == arg) then sel = it.name play(it) end\
+local function seek(off)\
+  off = math.max(1, math.min(#np.data, math.floor(off)))\
+  if np.held then np.held = off else begin(off) end\
 end\
-if not msg and #items == 0 then msg = \"Insert a music disc, or put .dfpwm files in My Documents\" end\
+\
+local function search(q)\
+  query, msg = q, \"Searching...\"\
+  fetch(API .. \"search=\" .. textutils.urlEncode(q), function(body, e)\
+    local r = body and textutils.unserialiseJSON(body)\
+    if type(r) ~= \"table\" then msg = \"Search failed: \" .. tostring(e or \"bad reply\") return end\
+    local items = {}\
+    for _, v in ipairs(r) do\
+      local it = { id = v.id, name = clean(v.name), artist = clean(v.artist) }\
+      if v.type == \"playlist\" then\
+        it.id, it.list = nil, {}\
+        for _, s in ipairs(v.playlist_items or {}) do it.list[#it.list + 1] = { id = s.id, name = clean(s.name), artist = clean(s.artist) } end\
+      end\
+      items[#items + 1] = it\
+    end\
+    while #views > 1 do views[#views] = nil end\
+    views[2] = { title = q, items = items }\
+    sel, top, msg = nil, 0, #items == 0 and \"Nothing found\" or nil\
+  end)\
+end\
+\
+-- Events that keep playing whatever the window is doing (also while typing in the search box).\
+local tick = os.startTimer(1)\
+local function handle(ev, a, c, d)\
+  if ev == \"speaker_audio_empty\" then pump()\
+  elseif ev == \"timer\" and np and a == np.wait then\
+    np.wait = nil\
+    pump()\
+  elseif ev == \"timer\" and a == tick then\
+    tick = os.startTimer(1)\
+    if np and np.done and pos() >= #np.data then np, msg = nil, \"Finished\" end\
+  elseif ev == \"http_success\" or ev == \"http_failure\" then\
+    local cb = reqs[a]\
+    if not cb then return end -- another program's request\
+    reqs[a] = nil\
+    local h = ev == \"http_success\" and c or d\
+    local body = ev == \"http_success\" and h.readAll()\
+    if h then h.close() end\
+    cb(body or nil, ev == \"http_failure\" and c)\
+  elseif ev == \"peripheral\" or ev == \"peripheral_detach\" then\
+    local had = spk[a]\
+    speakers()\
+    if np and np.sent then np.sent[a] = nil end\
+    if np and np.data and not np.held and not had and spk[a] then begin(math.floor(pos())) end -- a new speaker joins in step\
+    scan()\
+  elseif ev == \"disk\" or ev == \"disk_eject\" then\
+    if ev == \"disk_eject\" and np and np.side == a then np = nil end\
+    scan()\
+  end\
+end\
+\
+local function draw(typing)\
+  local w, h = root.getSize()\
+  local compact, cur, rows = w < 40, views[#views], h - 6\
+  b = {}\
+  ui.fill(root, 1, 3, w, h - 2, colors.black)\
+  ui.fill(root, 1, 1, w, 1, colors.blue)\
+  ui.text(root, 2, 1, ui.trunc(\"Media Player\", w - 12), colors.white, colors.blue)\
+  b.loop = ui.button(root, w - 9, 1, \"Loop \" .. loop, colors.white, colors.blue)\
+  if not typing then\
+    ui.fill(root, 1, 2, w, 1, colors.lightGray)\
+    local x = 2\
+    if #views > 1 then b.back = ui.button(root, 1, 2, \"\\17\", colors.white, colors.gray) x = 5 end\
+    b.search = { x = x, y = 2, w = w - x, h = 1 }\
+    ui.fill(root, x, 2, w - x, 1, colors.white)\
+    local label = cur.title or query\
+    ui.text(root, x, 2, ui.trunc(label or \"Search YouTube or paste a link\", w - x), label and colors.black or colors.gray, colors.white)\
+  end\
+  for i = 1, rows do\
+    local it, y = cur.items[top + i], i + 2\
+    if not it then break end\
+    local on = key(it) == sel\
+    local bg = on and colors.cyan or colors.black\
+    local right = it.list and #it.list .. \" songs\" or it.artist and it.artist:match(\"^%S+\") or \"\"\
+    local icon = it.side and \"\\14 \" or it.list and \"\\21 \" or it.id and \"\\16 \" or \"\\15 \"\
+    ui.fill(root, 1, y, w, 1, bg)\
+    ui.text(root, 2, y, ui.trunc(icon .. it.name, w - 3 - #right), np and key(np.it) == key(it) and colors.lime or colors.white, bg)\
+    ui.text(root, w - #right, y, right, on and colors.white or colors.gray, bg)\
+  end\
+  -- now playing + volume\
+  ui.fill(root, 1, h - 3, w, 3, colors.gray)\
+  local state = not np and \"Stopped\" or np.side and \"\\14 \" .. np.it.name or not np.data and \"Loading \" .. np.it.name\
+    or (np.held and \"Paused: \" or \"\\16 \") .. np.it.name\
+  ui.text(root, 2, h - 3, ui.trunc(state, w - 10), np and not np.held and colors.lime or colors.lightGray, colors.gray)\
+  b.vdn = ui.button(root, w - 7, h - 3, \"-\", colors.white, colors.gray)\
+  ui.text(root, w - 4, h - 3, (\"%2d\"):format(vol), colors.white, colors.gray)\
+  b.vup = ui.button(root, w - 2, h - 3, \"+\", colors.white, colors.gray)\
+  -- progress bar (click to seek)\
+  if np and np.data then\
+    local p, len = pos(), #np.data\
+    local t1, t2 = fmt(p / RATE), fmt(len / RATE)\
+    local bx, bw = 3 + #t1, w - 4 - #t1 - #t2\
+    ui.text(root, 2, h - 2, t1, colors.white, colors.gray)\
+    ui.text(root, w - #t2, h - 2, t2, colors.white, colors.gray)\
+    local done = math.floor(bw * p / len + 0.5)\
+    ui.fill(root, bx, h - 2, done, 1, colors.lime)\
+    ui.fill(root, bx + done, h - 2, bw - done, 1, colors.black)\
+    b.bar = { x = bx, y = h - 2, w = bw, h = 1 }\
+  end\
+  -- buttons\
+  local x = 2\
+  local function btn(id, label, fg, bg)\
+    if x + #label + 1 > w then return end\
+    b[id] = ui.button(root, x, h - 1, label, fg, bg)\
+    x = x + #label + 3\
+  end\
+  local going = np and np.data and not np.held\
+  btn(\"play\", going and (compact and \"||\" or \"Pause\") or (compact and \"\\16\" or \"Play\"), colors.white, colors.green)\
+  btn(\"stop\", \"Stop\", colors.white, colors.red)\
+  btn(\"next\", \"Next\", colors.black, colors.lightGray)\
+  btn(\"sync\", \"Sync\", colors.black, colors.lightGray)\
+  local it\
+  for _, i in ipairs(cur.items) do if key(i) == sel then it = i end end\
+  if it and it.side then btn(\"eject\", \"Eject\", colors.black, colors.lightGray) end\
+  -- status\
+  local hint = #views[1].items == 0 and #views == 1 and \"Search above, insert a disc, or put .dfpwm files in My Documents\"\
+  ui.fill(root, 1, h, w, 1, colors.lightGray)\
+  ui.text(root, 1, h, ui.trunc(msg or it and (it.artist and it.name .. \" - \" .. it.artist or it.name) or hint or \"Pick something to play\", w), colors.black, colors.lightGray)\
+  return it, rows\
+end\
+\
+-- Type in the search box while the music keeps going; a click elsewhere cancels and is handled as usual.\
+local function ask()\
+  local text, o, click = nil, { default = query }\
+  local r = b.search\
+  parallel.waitForAny(function() text = ui.input(root, r.x, r.y, r.w, o) end, function()\
+    while true do\
+      local e = { os.pullEvent() }\
+      if e[1] == \"mouse_click\" and not ui.hit(r, e[3], e[4]) then click = e return end\
+      handle(table.unpack(e))\
+      if o.box then draw(true) o.box.restoreCursor() end\
+    end\
+  end)\
+  if click then os.queueEvent(table.unpack(click))\
+  elseif text and text:match(\"%S\") then search(text) end\
+end\
+\
+speakers()\
+scan()\
+for i, it in ipairs(views[1].items) do\
+  if arg and (it.side == arg or it.path == arg) and not np then play(views[1].items, i) end\
+end\
 \
 while true do\
-  local w, h = root.getSize()\
-  local rows = h - 4\
-  ui.fill(root, 1, 1, w, h, colors.black)\
-  ui.fill(root, 1, 1, w, 1, colors.blue)\
-  ui.text(root, 2, 1, \"Media Player\", colors.white, colors.blue)\
-  for i = 1, rows do\
-    local it = items[top + i]\
-    if not it then break end\
-    local on = it.name == sel\
-    local bg = on and colors.cyan or colors.black\
-    ui.fill(root, 1, i + 1, w, 1, bg)\
-    ui.text(root, 2, i + 1, ui.trunc((it.side and \"\\14 \" or \"\\15 \") .. it.name, w - 2), playing and playing.name == it.name and colors.lime or colors.white, bg)\
-  end\
-  ui.fill(root, 1, h - 2, w, 1, colors.gray)\
-  ui.text(root, 2, h - 2, ui.trunc(playing and \"\\16 \" .. playing.name or \"Stopped\", w - 2), playing and colors.lime or colors.lightGray, colors.gray)\
-  ui.fill(root, 1, h - 1, w, 1, colors.gray)\
-  local b = {}\
-  b.play = ui.button(root, 2, h - 1, \"Play\", colors.white, colors.green)\
-  b.stop = ui.button(root, 9, h - 1, \"Stop\", colors.white, colors.red)\
-  b.eject = ui.button(root, 16, h - 1, \"Eject\", colors.black, colors.lightGray)\
-  ui.fill(root, 1, h, w, 1, colors.lightGray)\
-  ui.text(root, 1, h, ui.trunc(msg or sel or \"Pick something to play\", w), colors.black, colors.lightGray)\
-\
-  local ev, a, x, y = os.pullEvent()\
-  local it\
-  for _, i in ipairs(items) do if i.name == sel then it = i end end\
-  if ev == \"speaker_audio_empty\" then pump()\
-  elseif ev == \"disk\" or ev == \"disk_eject\" or ev == \"peripheral\" or ev == \"peripheral_detach\" then\
-    if ev == \"disk_eject\" and playing and playing.side == a then playing = nil end\
-    scan()\
-  elseif ev == \"mouse_click\" then\
-    if ui.hit(b.play, x, y) then if it then play(it) else msg = \"Pick something to play\" end\
+  local it, rows = draw()\
+  local e = { os.pullEvent() }\
+  local ev, a, x, y = e[1], e[2], e[3], e[4]\
+  local cur = views[#views]\
+  handle(table.unpack(e))\
+  if ev == \"mouse_click\" then\
+    if ui.hit(b.loop, x, y) then loop = LOOPS[loop]\
+    elseif ui.hit(b.back, x, y) then views[#views] = nil sel, top = nil, 0\
+    elseif ui.hit(b.search, x, y) then ask()\
+    elseif ui.hit(b.play, x, y) then\
+      if np and np.data and (not it or key(np.it) == key(it)) then pause()\
+      elseif it then for i, v in ipairs(cur.items) do if v == it then play(cur.items, i) end end\
+      else msg = \"Pick something to play\" end\
     elseif ui.hit(b.stop, x, y) then stop()\
+    elseif ui.hit(b.next, x, y) then\
+      local ni = np and nextIndex(np.q, np.i, true)\
+      if ni then play(np.q, ni) else stop() end\
+    elseif ui.hit(b.sync, x, y) then\
+      -- Speakers can drift into cutting out every few seconds; restarting them from here fixes it.\
+      if np and np.data and not np.held then begin(math.floor(pos())) msg = \"Resynced the speakers\" end\
     elseif ui.hit(b.eject, x, y) then\
-      if it and it.side then if playing and playing.side == it.side then stop() end disk.eject(it.side) sel = nil\
-      else msg = \"Pick a disc to eject\" end\
-    elseif y >= 2 and y <= rows + 1 and items[top + y - 1] then\
-      local was = sel\
-      sel, msg = items[top + y - 1].name, nil\
-      if was == sel then play(items[top + y - 1]) end -- second click plays\
+      if np and np.side == it.side then stop() end\
+      disk.eject(it.side) sel = nil\
+    elseif ui.hit(b.bar, x, y) then seek((x - b.bar.x + 0.5) / b.bar.w * #np.data)\
+    elseif ui.hit(b.vdn, x, y) or ui.hit(b.vup, x, y) then\
+      vol = math.max(0, math.min(12, vol + (ui.hit(b.vup, x, y) and 1 or -1)))\
+      settings.set(\"pogos.mediaVolume\", vol) settings.save()\
+    elseif y >= 3 and y <= rows + 2 and cur.items[top + y - 2] then\
+      local i = top + y - 2\
+      if key(cur.items[i]) == sel then play(cur.items, i) -- second click plays (or opens a playlist)\
+      else sel, msg = key(cur.items[i]), nil end\
     end\
-  elseif ev == \"mouse_scroll\" then top = math.max(0, math.min(top + a, #items - rows))\
-  end\
+  elseif ev == \"mouse_scroll\" then top = math.max(0, math.min(top + a, #cur.items - rows)) end\
 end\
 ",
 ["pogos/apps/messenger.lua"] = "-- Pog Messenger: chat with any pognet address. Contacts are saved in pogos.contacts;\
@@ -4253,7 +4502,7 @@ local function apps(home, edition)\
     { id = \"control\", name = \"Control Panel\", icon = \"control\", path = \"/pogos/apps/control.lua\", w = 42, h = 16, place = true },\
     { id = \"cloud\", name = \"PogFiles\", icon = \"cloud\", path = \"/pogos/apps/cloud.lua\", w = 40, h = 13, place = true },\
     { id = \"store\", name = \"PogApps\", icon = \"store\", path = \"/pogos/apps/store.lua\", w = 42, h = 14 },\
-    { id = \"media\", name = \"Media Player\", icon = \"media\", path = \"/pogos/apps/media.lua\", w = 38, h = 12 },\
+    { id = \"media\", name = \"Media Player\", icon = \"media\", path = \"/pogos/apps/media.lua\", w = 46, h = 14 },\
     { id = \"taskmgr\", name = \"Task Manager\", icon = \"taskmgr\", path = \"/pogos/apps/taskmgr.lua\", w = 40, h = 13, single = true },\
     { id = \"update\", name = \"PogOS Update\", icon = \"update\", path = \"/pogos/apps/update.lua\", w = 40, h = 14 },\
     { id = \"about\", name = \"About PogOS\", icon = \"about\", path = \"/pogos/apps/about.lua\", w = 34, h = 11, place = true },\
@@ -6201,7 +6450,7 @@ term.setBackgroundColour(colours.black)\
 term.clear()\
 term.setCursorPos(1, 1)\
 ",
-["pogos/files.txt"] = "build 2026-12-21 16:45\
+["pogos/files.txt"] = "build 2026-12-21 17:16\
 pog/box.lua f6b24f55cbd42722c34e41a6b0f20004d14b9efadca3589fed5a68e7a183b22a\
 pog/chacha20.lua a334b89415809e80d4bf56589c07dbb7804662516400a8f80c5b493d4a2e0ebd\
 pog/client.lua e94c416e98f82d3c2e65f79ab030bc106cd4f502593aa9a230c0910a8ecdf670\
@@ -6215,7 +6464,7 @@ pogos/apps/control.lua 97315c6b8d27e793a1d6325d4c107a0197553e7826cbd992002a0913c
 pogos/apps/explorer.lua bd0fbe3a999c5253d682f4c803f226364e0ca0cc4abfec8f07d1cdb2d7939c4d\
 pogos/apps/files.lua b15533493dacab913e23354d44bf2c6cb343fa60b8cb444d334fc86577a9e836\
 pogos/apps/mail.lua 3e28232d37cdd10bfb65a0a59a512fb735a23896418798d35a37b7407d16086a\
-pogos/apps/media.lua 1a4bb6d2415186e7bb1d07e87d78c65ee256872d3321de39a1a748c38fec4010\
+pogos/apps/media.lua 74c3757fba81bc51781d3818bfb511d87375981ab4b3fd7394b1a5ff1b3c380f\
 pogos/apps/messenger.lua 214828bdbfd76a1189630499438bed12f2317612c44d7dd3e71147173db63d20\
 pogos/apps/network.lua 69c8f417881eb9d73b8e51a21fc01e0c8c0fa9a1c9791fca6dc1231a8a4c2aa4\
 pogos/apps/notepad.lua 116b4eaf13ef3bd76743007e0d3e450f0b60500ca67b2912e18fb462074b82fc\
@@ -6230,7 +6479,7 @@ pogos/phone.lua 0bdd6d8ae84d19531245428f7e8887eb9475d5d22bc28925b0ce43329afaebd7
 pogos/setup.lua 2714470fa464cff094f3119b22f13e099b37087d4e446a1b522dfbac804aba1c\
 pogos/ui.lua c1e68c1095950e940a98458f9b64f67269f0a95bcfeff496b269a5174dc7ea93\
 pogos/update.lua 98eafd5f519e3ef4bde90e73afa8c475be334ad15fc58be4cc12eb8b15cd91fd\
-pogos/wm.lua 5c139ba5fd2c48952eeaab82717d36753e8c860d92afdd2325d3653cb922e3cd\
+pogos/wm.lua db1297d678cbe151fe0b844fce53acdc3eba9eac35706cb1b210fd42af3259c7\
 pog/page.lua 5970b1a1ba3d31c577648baef1ad364e4c09039c85d6be871bcb87d931346682\
 pog/rpc.lua fc1cb7352a5cb02b02c4a9b66cee86c209b8b0a2545c2aea73c7c268e501633c\
 pog/sha256.lua 03e71702708462e97eca3d2b529d980b8773fd37d1c3644a7604a7ceea844f9f\

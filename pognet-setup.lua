@@ -1717,9 +1717,12 @@ if x.owner == acct and n ~= name then mine = mine + 1 end\
 end\
 if total > STORE_MAX then error(\"the app store is full\", 0) end\
 if mine >= PER and acct ~= DC then error(\"you already have \" .. PER .. \" apps\", 0) end\
+local same = old ~= nil\
+for p, sum in pairs(sums) do same = same and old.files[p] == sum end\
+for p in pairs(old and old.files or {}) do same = same and sums[p] ~= nil end\
 db.save(DIR .. name .. \".db\", req.files)\
 t[name] = { owner = old and old.owner or acct, desc = clean(req.desc ~= \"\" and req.desc or old and old.desc or \"\"):sub(1, 80), files = sums,\
-size = size, version = (old and old.version or 0) + 1, at = os.epoch(\"utc\"), downloads = old and old.downloads or 0, gh = gh }\
+size = size, version = (old and old.version or 0) + (same and 0 or 1), at = os.epoch(\"utc\"), downloads = old and old.downloads or 0, gh = gh }\
 print((\"published %s v%d (%s)\"):format(name, t[name].version, acct))\
 return { version = t[name].version }\
 end)\
@@ -1734,33 +1737,67 @@ local d = h.readAll()\
 h.close()\
 return d\
 end\
-local function github()\
+local function fromApi()\
 local commit = fetch(\"https://api.github.com/repos/\" .. REPO .. \"/commits/HEAD\", { Accept = \"application/vnd.github.sha\" })\
 commit = commit:match(\"^%s*(%x+)%s*$\") or error(\"odd answer for the latest commit: \" .. commit:sub(1, 40), 0)\
 if commit == seen then return end\
 local tree = textutils.unserializeJSON(fetch(\"https://api.github.com/repos/\" .. REPO .. \"/git/trees/\" .. commit .. \"?recursive=1\"))\
 if type(tree) ~= \"table\" or type(tree.tree) ~= \"table\" or tree.truncated then error(\"can't read the repo's file list\", 0) end\
-local found = {}\
+local list = {}\
 for _, e in ipairs(tree.tree) do\
-local rest = e.type == \"blob\" and tostring(e.path):match(\"^apps/(.+)$\")\
+if e.type == \"blob\" then list[#list + 1] = { path = tostring(e.path), id = e.sha, url = \"https://raw.githubusercontent.com/\" .. REPO .. \"/\" .. commit .. \"/\" .. tostring(e.path) } end\
+end\
+return commit, list\
+end\
+local B64 = \"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/\"\
+local function hex(b64)\
+local bits, out = {}, {}\
+for c in b64:gmatch(\"[%w%+/]\") do local n = B64:find(c, 1, true) - 1 for i = 5, 0, -1 do bits[#bits + 1] = math.floor(n / 2 ^ i) % 2 end end\
+for i = 1, #bits - 3, 4 do out[#out + 1] = (\"%x\"):format(bits[i] * 8 + bits[i + 1] * 4 + bits[i + 2] * 2 + bits[i + 3]) end\
+return table.concat(out)\
+end\
+local function fromCdn()\
+local body = fetch(\"https://data.jsdelivr.com/v1/packages/gh/\" .. REPO .. \"@main?structure=flat\")\
+local t = textutils.unserializeJSON(body)\
+if type(t) ~= \"table\" or type(t.files) ~= \"table\" then error(\"can't read jsDelivr's copy of the repo\", 0) end\
+local mark = sha.digest(body)\
+if mark == seen then return end\
+local list = {}\
+for _, f in ipairs(t.files) do\
+local p = tostring(f.name):sub(2)\
+list[#list + 1] = { path = p, id = hex(tostring(f.hash)), url = \"https://cdn.jsdelivr.net/gh/\" .. REPO .. \"@main/\" .. p }\
+end\
+return mark, list\
+end\
+local warned\
+local function github()\
+local ok, mark, list = pcall(fromApi)\
+if not ok then\
+if not warned then print(\"github: \" .. tostring(mark) .. \": using jsDelivr's copy\") warned = true end\
+mark, list = fromCdn()\
+end\
+if not mark then return end\
+local found = {}\
+for _, e in ipairs(list) do\
+local rest = e.path:match(\"^apps/(.+)$\")\
 local name, p = rest and rest:match(\"^([^/]+)%.lua$\")\
 if name then p = name .. \".lua\" elseif rest then name, p = rest:match(\"^([^/]+)/(.+)$\") end\
 if name and net.label(name) and not official(name) and okPath(p) then\
-found[name] = found[name] or { shas = {}, paths = {} }\
-found[name].shas[p], found[name].paths[p] = e.sha, e.path\
+found[name] = found[name] or { ids = {}, urls = {} }\
+found[name].ids[p], found[name].urls[p] = e.id, e.url\
 end\
 end\
 local cur = db.load(DB).apps or {}\
 for name, f in pairs(found) do\
 local x, same = cur[name], cur[name] and cur[name].gh and true\
-for p, sum in pairs(f.shas) do same = same and x.gh[p] == sum end\
-for p in pairs(x and x.gh or {}) do same = same and f.shas[p] ~= nil end\
+for p, id in pairs(f.ids) do same = same and x.gh[p] == id end\
+for p in pairs(x and x.gh or {}) do same = same and f.ids[p] ~= nil end\
 if x and x.owner ~= DC then print(\"github: skipped \" .. name .. \", \" .. x.owner .. \" has that name\")\
 elseif not same then\
 local files = {}\
-for p, path in pairs(f.paths) do files[p] = fetch(\"https://raw.githubusercontent.com/\" .. REPO .. \"/\" .. commit .. \"/\" .. path) end\
+for p, url in pairs(f.urls) do files[p] = fetch(url) end\
 local ok, err = pcall(store, DC, { pkg = name, files = files,\
-desc = (files[name .. \".lua\"] or \"\"):match(\"^%-%-%s*([^\\n]*)\") or \"from github.com/\" .. REPO }, f.shas)\
+desc = (files[name .. \".lua\"] or \"\"):match(\"^%-%-%s*([^\\n]*)\") or \"from github.com/\" .. REPO }, f.ids)\
 print(ok and \"github: \" .. name .. \" updated\" or \"github: \" .. name .. \": \" .. err)\
 end\
 end\
@@ -1772,8 +1809,8 @@ print(\"github: removed \" .. name)\
 end\
 end\
 local n = 0 for _ in pairs(found) do n = n + 1 end\
-print((\"github: %s at %s, %d apps\"):format(REPO, commit:sub(1, 7), n))\
-seen = commit\
+print((\"github: %s at %s, %d apps\"):format(REPO, mark:sub(1, 7), n))\
+seen = mark\
 end\
 local function page(path, q)\
 if path == \"/\" then\
@@ -2609,106 +2646,98 @@ end\
 ",
 }
 local roles = {
-  customer = { "pog/sha256.lua", "pog/chacha20.lua", "pog/net.lua", "pog/client.lua", "pog/rpc.lua", "pog/box.lua", "pog/e2e.lua", "pog/page.lua", "pog/db.lua", "pogsetup.lua", "pogping.lua", "pogbench.lua", "pogweb.lua", "pogserve.lua", "pogbank.lua", "pogmail.lua", "pogfiles.lua", "pogreg.lua", "pogshop.lua", "pogget.lua", "pogsite.lua", "pogchat.lua", "examples/forum.lua" },
   dc = { "pog/sha256.lua", "pog/chacha20.lua", "pog/net.lua", "pog/client.lua", "pog/rpc.lua", "pog/box.lua", "pog/e2e.lua", "pog/page.lua", "pog/db.lua", "pogsetup.lua", "pogping.lua", "pogbench.lua", "pogweb.lua", "pogserve.lua", "pogbank.lua", "pogmail.lua", "pogfiles.lua", "pogreg.lua", "pogshop.lua", "pogget.lua", "pogsite.lua", "pogchat.lua", "examples/forum.lua", "pogregd.lua", "pogbankd.lua", "pogmaild.lua", "pogfilesd.lua", "pogsearchd.lua", "pogappsd.lua", "pogsitesd.lua", "pogmarketd.lua", "pogchatd.lua" },
   pop = { "pog/sha256.lua", "pog/chacha20.lua", "pog/net.lua", "pog/db.lua", "pop.lua" },
+  customer = { "pog/sha256.lua", "pog/chacha20.lua", "pog/net.lua", "pog/client.lua", "pog/rpc.lua", "pog/box.lua", "pog/e2e.lua", "pog/page.lua", "pog/db.lua", "pogsetup.lua", "pogping.lua", "pogbench.lua", "pogweb.lua", "pogserve.lua", "pogbank.lua", "pogmail.lua", "pogfiles.lua", "pogreg.lua", "pogshop.lua", "pogget.lua", "pogsite.lua", "pogchat.lua", "examples/forum.lua" },
 }
--- (installer body, appended by tools/pack.lua after the files and roles tables)
 local SERVICES = { registry = "pogregd", bank = "pogbankd", mail = "pogmaild", files = "pogfilesd", search = "pogsearchd",
-  apps = "pogappsd", sites = "pogsitesd", market = "pogmarketd", chat = "pogchatd" }
+apps = "pogappsd", sites = "pogsitesd", market = "pogmarketd", chat = "pogchatd" }
 local ALL = { "registry", "bank", "mail", "files", "search", "apps", "sites", "market", "chat" }
--- /apps/<app> on the shell path; pogget update at boot (`set pog.autoupdate off` to stop)
 local APPS = 'if fs.isDir("/apps") then for _, d in ipairs(fs.list("/apps")) do shell.setPath(shell.path() .. ":/apps/" .. d) end end\n'
-  .. 'if settings.get("pog.autoupdate") ~= "off" and settings.get("pog.user") and not (fs.exists("/startup/pognet.lua") and fs.open("/startup/pognet.lua", "r").readAll():find("pogappsd")) then shell.run("pogget update") end\n' -- the store\'s own computer: not up yet, publish updates it
+.. 'if settings.get("pog.autoupdate") ~= "off" and settings.get("pog.user") and not (fs.exists("/startup/pognet.lua") and fs.open("/startup/pognet.lua", "r").readAll():find("pogappsd")) then shell.run("pogget update") end\n' -- the store\'s own computer: not up yet, publish updates it
 local STARTUP = { pop = 'shell.run("pop")\n' }
 local NEXT = {
-  customer = { "Next: run pogsetup. Then try pogweb, pogchat, pogget, pogbank, pogmail.",
-    "Host a site: pages in /srv/www, then pogserve (or pogsite push). Forum example: /examples/forum.lua" },
-  pop = { "Next: set pog.isp <name> (default pognet), pop add <user> <password> [basic|fibre], then reboot.",
-    "pop starts on boot from /startup/pognet.lua." },
-  dc = { "Next: pogsetup as the DC account (customer dc on pognet), then reboot.",
-    "Services start on boot from /startup/pognet.lua. New installer later: pognet-setup publish." },
+customer = { "Next: run pogsetup. Then try pogweb, pogchat, pogget, pogbank, pogmail.",
+"Host a site: pages in /srv/www, then pogserve (or pogsite push). Forum example: /examples/forum.lua" },
+pop = { "Next: set pog.isp <name> (default pognet), pop add <user> <password> [basic|fibre], then reboot.",
+"pop starts on boot from /startup/pognet.lua." },
+dc = { "Next: pogsetup as the DC account (customer dc on pognet), then reboot.",
+"Services start on boot from /startup/pognet.lua. New installer later: pognet-setup publish." },
 }
-
 local role, svc = ..., { select(2, ...) }
 if not role then
-  print("pognet setup")
-  print(" 1 customer (browse, mail, bank, files, host a site or shop)")
-  print(" 2 ISP POP")
-  print(" 3 datacenter: all services (or some: pognet-setup dc bank mail)")
-  print(" 4 copy this installer to a floppy disk")
-  write("> ")
-  role = ({ "customer", "pop", "dc", "disk" })[tonumber(read())]
+print("pognet setup")
+print(" 1 customer (browse, mail, bank, files, host a site or shop)")
+print(" 2 ISP POP")
+print(" 3 datacenter: all services (or some: pognet-setup dc bank mail)")
+print(" 4 copy this installer to a floppy disk")
+write("> ")
+role = ({ "customer", "pop", "dc", "disk" })[tonumber(read())]
 end
-
 if role == "disk" then
-  local d = peripheral.find("drive")
-  local mount = d and d.getMountPath()
-  if not mount then return print("put a floppy disk in an attached disk drive") end
-  fs.delete(fs.combine(mount, "pognet-setup.lua"))
-  fs.copy(shell.getRunningProgram(), fs.combine(mount, "pognet-setup.lua"))
-  d.setDiskLabel("pognet installer")
-  return print("copied. On any computer: " .. mount .. "/pognet-setup")
+local d = peripheral.find("drive")
+local mount = d and d.getMountPath()
+if not mount then return print("put a floppy disk in an attached disk drive") end
+fs.delete(fs.combine(mount, "pognet-setup.lua"))
+fs.copy(shell.getRunningProgram(), fs.combine(mount, "pognet-setup.lua"))
+d.setDiskLabel("pognet installer")
+return print("copied. On any computer: " .. mount .. "/pognet-setup")
 end
-
--- publish: upload this installer's programs to PogApps, so every pognet computer updates to them.
--- Run on a DC computer logged in as the DC account (pogsetup).
 if role == "publish" then
-  for _, p in ipairs(roles.dc) do -- this DC computer too: it can't pogget from itself at boot
-    if fs.exists("/" .. p) then local f = fs.open("/" .. p, "w") f.write(files[p]) f.close() end
-  end
-  package.path = "/?.lua;" .. package.path
-  local s = assert(require("pog.client").connect())
-  local apps, inCustomer = require("pog.net").service("apps"), {}
-  for _, p in ipairs(roles.customer) do inCustomer[p] = true end
-  local pkgs = { pognet = roles.customer, ["pognet-pop"] = roles.pop, ["pognet-dc"] = {} }
-  for _, p in ipairs(roles.dc) do if not inCustomer[p] then table.insert(pkgs["pognet-dc"], p) end end
-  for name, list in pairs(pkgs) do
-    local t = {} for _, p in ipairs(list) do t[p] = files[p] end
-    local r, err = require("pog.rpc").call(s, apps, { op = "publish", pkg = name, files = t, desc = "pognet's own programs" }, 20)
-    print(r and ("published %s v%d"):format(name, r.version) or ("%s failed: %s"):format(name, err))
-  end
-  return print("This computer has the new files too: reboot it.")
+for _, p in ipairs(roles.dc) do
+if fs.exists("/" .. p) then local f = fs.open("/" .. p, "w") f.write(files[p]) f.close() end
 end
-
-if role == "dc" then -- dc [registry|bank|mail|...]: one service per computer spreads the load
-  if #svc == 0 then svc = ALL end
-  local progs = {}
-  for _, s in ipairs(svc) do
-    if not SERVICES[s] then return print("unknown service " .. s .. ": use " .. table.concat(ALL, ", ")) end
-    progs[#progs + 1] = ("%q"):format(SERVICES[s])
-  end
-  STARTUP.dc = #progs == 1 and ("shell.run(%s)\n"):format(progs[1]) -- tabs need an advanced computer
-    or "for _, p in ipairs({ " .. table.concat(progs, ", ") .. " }) do multishell.setTitle(shell.openTab(p), p) end\n"
+package.path = "/?.lua;" .. package.path
+local s = assert(require("pog.client").connect())
+local apps, inCustomer = require("pog.net").service("apps"), {}
+for _, p in ipairs(roles.customer) do inCustomer[p] = true end
+local pkgs = { pognet = roles.customer, ["pognet-pop"] = roles.pop, ["pognet-dc"] = {} }
+for _, p in ipairs(roles.dc) do if not inCustomer[p] then table.insert(pkgs["pognet-dc"], p) end end
+for name, list in pairs(pkgs) do
+local t = {} for _, p in ipairs(list) do t[p] = files[p] end
+local r, err = require("pog.rpc").call(s, apps, { op = "publish", pkg = name, files = t, desc = "pognet's own programs" }, 20)
+print(r and ("published %s v%d"):format(name, r.version) or ("%s failed: %s"):format(name, err))
+end
+return print("This computer has the new files too: reboot it.")
+end
+if role == "dc" then
+if #svc == 0 then svc = ALL end
+local progs = {}
+for _, s in ipairs(svc) do
+if not SERVICES[s] then return print("unknown service " .. s .. ": use " .. table.concat(ALL, ", ")) end
+progs[#progs + 1] = ("%q"):format(SERVICES[s])
+end
+STARTUP.dc = #progs == 1 and ("shell.run(%s)\n"):format(progs[1])
+or "for _, p in ipairs({ " .. table.concat(progs, ", ") .. " }) do multishell.setTitle(shell.openTab(p), p) end\n"
 end
 if not roles[role] then return print("usage: pognet-setup [customer | pop | dc [" .. table.concat(ALL, " ") .. "] | disk | publish]") end
 for _, p in ipairs(roles[role]) do
-  local f = fs.open("/" .. p, "w")
-  f.write(files[p])
-  f.close()
+local f = fs.open("/" .. p, "w")
+f.write(files[p])
+f.close()
 end
 if STARTUP[role] then
-  local f = fs.open("/startup/pognet.lua", "w")
-  f.write(STARTUP[role])
-  f.close()
+local f = fs.open("/startup/pognet.lua", "w")
+f.write(STARTUP[role])
+f.close()
 end
-if role ~= "pop" then -- POPs update themselves (pop.lua); the rest through pogget
-  local f = fs.open("/startup/pogapps.lua", "w")
-  f.write(APPS)
-  f.close()
-  f = fs.open("/pog/installed.db", "r")
-  local inst = f and textutils.unserialize(f.readAll()) or {}
-  if f then f.close() end
-  inst.pognet = { version = 0, files = roles.customer }
-  if role == "dc" then
-    local dcOnly, inCustomer = {}, {}
-    for _, p in ipairs(roles.customer) do inCustomer[p] = true end
-    for _, p in ipairs(roles.dc) do if not inCustomer[p] then dcOnly[#dcOnly + 1] = p end end
-    inst["pognet-dc"] = { version = 0, files = dcOnly }
-  end
-  f = fs.open("/pog/installed.db", "w")
-  f.write(textutils.serialize(inst))
-  f.close()
+if role ~= "pop" then
+local f = fs.open("/startup/pogapps.lua", "w")
+f.write(APPS)
+f.close()
+f = fs.open("/pog/installed.db", "r")
+local inst = f and textutils.unserialize(f.readAll()) or {}
+if f then f.close() end
+inst.pognet = { version = 0, files = roles.customer }
+if role == "dc" then
+local dcOnly, inCustomer = {}, {}
+for _, p in ipairs(roles.customer) do inCustomer[p] = true end
+for _, p in ipairs(roles.dc) do if not inCustomer[p] then dcOnly[#dcOnly + 1] = p end end
+inst["pognet-dc"] = { version = 0, files = dcOnly }
+end
+f = fs.open("/pog/installed.db", "w")
+f.write(textutils.serialize(inst))
+f.close()
 end
 print(("installed %d files for %s"):format(#roles[role], role))
 for _, l in ipairs(NEXT[role]) do print(l) end
