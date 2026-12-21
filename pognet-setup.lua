@@ -2037,7 +2037,7 @@ if not okPath(p) or type(data) ~= \"string\" then error(\"bad file name \" .. to
 sums[p], size = sha.digest(data), size + #data\
 end\
 if not official(name) and not req.files[name .. \".lua\"] then error(\"an app needs \" .. name .. \".lua: that's what runs\", 0) end\
-if size > (official(name) and OFFICIAL_MAX or APP_MAX) then error((\"too big: %d KB\"):format(math.floor(size / 1024)), 0) end\
+if size > ((official(name) or acct == DC) and OFFICIAL_MAX or APP_MAX) then error((\"too big: %d KB\"):format(math.floor(size / 1024)), 0) end\
 return apps(function(t)\
 local old, mine, total = t[name], 0, size\
 if old and old.owner ~= acct and acct ~= DC then error(name .. \" belongs to \" .. old.owner, 0) end\
@@ -2987,9 +2987,9 @@ end\
 ",
 }
 local roles = {
-  pop = { "pog/sha256.lua", "pog/chacha20.lua", "pog/net.lua", "pog/db.lua", "pop.lua" },
-  dc = { "pog/sha256.lua", "pog/chacha20.lua", "pog/net.lua", "pog/client.lua", "pog/rpc.lua", "pog/box.lua", "pog/e2e.lua", "pog/page.lua", "pog/db.lua", "pogsetup.lua", "pogping.lua", "pogbench.lua", "pogweb.lua", "pogserve.lua", "pogbank.lua", "pogmail.lua", "pogfiles.lua", "pogreg.lua", "pogshop.lua", "pogget.lua", "pogsite.lua", "pogchat.lua", "examples/forum.lua", "pogregd.lua", "pogbankd.lua", "pogmaild.lua", "pogfilesd.lua", "pogsearchd.lua", "pogappsd.lua", "pogsitesd.lua", "pogmarketd.lua", "pogchatd.lua" },
   customer = { "pog/sha256.lua", "pog/chacha20.lua", "pog/net.lua", "pog/client.lua", "pog/rpc.lua", "pog/box.lua", "pog/e2e.lua", "pog/page.lua", "pog/db.lua", "pogsetup.lua", "pogping.lua", "pogbench.lua", "pogweb.lua", "pogserve.lua", "pogbank.lua", "pogmail.lua", "pogfiles.lua", "pogreg.lua", "pogshop.lua", "pogget.lua", "pogsite.lua", "pogchat.lua", "examples/forum.lua" },
+  dc = { "pog/sha256.lua", "pog/chacha20.lua", "pog/net.lua", "pog/client.lua", "pog/rpc.lua", "pog/box.lua", "pog/e2e.lua", "pog/page.lua", "pog/db.lua", "pogsetup.lua", "pogping.lua", "pogbench.lua", "pogweb.lua", "pogserve.lua", "pogbank.lua", "pogmail.lua", "pogfiles.lua", "pogreg.lua", "pogshop.lua", "pogget.lua", "pogsite.lua", "pogchat.lua", "examples/forum.lua", "pogregd.lua", "pogbankd.lua", "pogmaild.lua", "pogfilesd.lua", "pogsearchd.lua", "pogappsd.lua", "pogsitesd.lua", "pogmarketd.lua", "pogchatd.lua" },
+  pop = { "pog/sha256.lua", "pog/chacha20.lua", "pog/net.lua", "pog/db.lua", "pop.lua" },
 }
 local SERVICES = { registry = "pogregd", bank = "pogbankd", mail = "pogmaild", files = "pogfilesd", search = "pogsearchd",
 apps = "pogappsd", sites = "pogsitesd", market = "pogmarketd", chat = "pogchatd" }
