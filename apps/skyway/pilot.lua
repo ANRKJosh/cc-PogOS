@@ -56,9 +56,9 @@ local flash -- { text, until }
 
 local function say(text, col) flash = { text, os.clock() + 4, col } end
 local function addMsg(text)
-  table.insert(S.msgs, 1, { text = text, t = os.clock() })
+  table.insert(S.msgs, 1, { text = text, t = os.clock(), at = os.epoch("utc") })
   flash = nil
-  S.msgs[9] = nil
+  S.msgs[51] = nil
 end
 
 -- Link state: what the tower last said if it said it recently, else lost (bypassable).
@@ -277,6 +277,7 @@ local function receive(m)
   elseif m.sky == "msg" then
     local text = L.str(m.text, 120)
     addMsg("ATC: " .. text)
+    S.unread = S.msgs[1] -- stays up until clicked or answered: 20 s is easy to miss mid-flight
     pogos.notify("Skyway ATC", text, "app:skyway")
     L.beep()
   elseif m.sky == "route" then
@@ -355,6 +356,10 @@ end
 
 -------------------------------------------------------------------------------- screen
 local B, cells = {}, {}
+
+local function msgCol(text)
+  return text:sub(1, 4) == "ATC:" and colors.yellow or text:sub(1, 4) == "You:" and colors.lightBlue or colors.lightGray
+end
 
 local function draw()
   local w, h = root.getSize()
@@ -447,6 +452,17 @@ local function draw()
     ui.text(root, x + 13, y + 1, lock and "LOCKED" or "", colors.red, colors.black)
     y = y + 2
   end
+  -- recent messages in whatever room is left; click (or J) for the full history
+  if y + 2 <= h - 2 then
+    y = y + 1
+    ui.text(root, x, y, ui.trunc("MESSAGES  J: all", pw), colors.gray, colors.black)
+    B.log = { x = x, y = y, w = pw, h = h - 1 - y }
+    for i = 1, h - 2 - y do
+      local m = S.msgs[i]
+      if not m then break end
+      ui.text(root, x, y + i, ui.trunc(L.hhmm(m.at) .. " " .. m.text, pw), msgCol(m.text), colors.black)
+    end
+  end
 
   -- message line
   ui.fill(root, 1, h - 1, w, 1, colors.gray)
@@ -454,11 +470,12 @@ local function draw()
   if flash and os.clock() < flash[2] then line, lcol = flash[1], flash[3] or colors.yellow
   elseif S.zone then line, lcol = "NO-FLY ZONE " .. S.zone .. ": leave now", colors.red
   elseif S.alert then line, lcol = ("TRAFFIC %s %dm %s"):format(S.alert.call, math.floor(S.alert.d), L.compass(S.alert.brg)), colors.red
+  elseif S.unread then line, lcol = S.unread.text, colors.white
   elseif S.msgs[1] and os.clock() - S.msgs[1].t < 20 then line, lcol = S.msgs[1].text, colors.yellow
   elseif locked(st) and S.atc and S.heard and st ~= "lost" then
     line, lcol = L.STATE[st][1] .. (S.atc.reason ~= "" and ": " .. S.atc.reason or "") .. (S.atc.by ~= "" and " (" .. S.atc.by .. ")" or ""), colors.red
   elseif st == "lost" then line, lcol = "Tower not answering. Bypass to fly uncontrolled.", colors.orange
-  else line, lcol = "WASD fly  R/F burner  G go to  B land  P save place  H hold  Space stop", colors.lightGray end
+  else line, lcol = "WASD/RF fly G goto B land P place H hold Spc stop", colors.lightGray end
   ui.text(root, 1, h - 1, ui.trunc(line, w), lcol, colors.gray)
 
   ui.fill(root, 1, h, w, 1, colors.lightGray)
@@ -471,7 +488,7 @@ local function draw()
   local up = cfg.atc ~= "" and S.heard and os.clock() - S.heard < L.LOST
   if S.offer then btn("acc", "Accept", colors.white, colors.green) btn("dec", "Decline", colors.white, colors.red) end
   if up and st ~= "cleared" then btn("req", S.req and "Requested" or "Request", colors.white, S.req and colors.gray or colors.green) end
-  if up then btn("msg", "Radio") end
+  if up then btn("msg", S.unread and "Radio*" or "Radio") end
   if st == "lost" then btn("bypass", "Bypass", colors.black, colors.yellow) end
   btn("auto", S.ap and "Auto off" or "Auto", colors.black, S.ap and colors.cyan or colors.white)
   btn("land", S.land and "Landing" or "Land", colors.black, S.land and colors.orange or colors.white)
@@ -521,7 +538,7 @@ local function setup()
     end
     ui.fill(root, 1, h, w, 1, colors.lightGray)
     b.done = ui.button(root, 1, h, "Done", colors.white, colors.green)
-    b.tower = ui.button(root, 8, h, "Tower mode", colors.black, colors.white)
+    b.tower = ui.button(root, 8, h, "ATC roles", colors.black, colors.white)
     local _, btn, cx, cy = os.pullEvent("mouse_click")
     if ui.hit(b.done, cx, cy) or ui.hit(b.tower, cx, cy) then
       for k, v in pairs(old) do if v ~= cfg.out[k] then drive(v, 0) end end
@@ -529,7 +546,7 @@ local function setup()
       settings.set("skyway.call", cfg.call) settings.set("skyway.atc", cfg.atc)
       settings.set("skyway.out", cfg.out) settings.set("skyway.inv", cfg.inv) settings.set("skyway.twin", cfg.twin)
       settings.save()
-      if ui.hit(b.tower, cx, cy) then return "tower" end
+      if ui.hit(b.tower, cx, cy) then return "choose" end
       apply()
       return
     elseif ui.hit(b.call, cx, cy) then
@@ -574,6 +591,7 @@ end
 local function idle() if not S.ap and not busy() then S.on = {} apply() end end -- before a prompt: read() eats key_up
 
 local function radio()
+  S.unread = nil
   idle()
   local s = L.prompt(root, "To tower: ")
   if s then
@@ -695,8 +713,54 @@ local function cockpit()
   if not pcall(L.cockpit, mon, cfg.call .. "  " .. lab, col, S.view[5], lines) then mon = nil end
 end
 
+-- Full message history: newest first, scroll bar, Clear. Flying keys pause (like a prompt); autopilot carries on.
+local function history()
+  S.unread = nil
+  idle()
+  local top, frame = 1, os.startTimer(0)
+  while true do
+    local w, h = root.getSize()
+    local lines = {}
+    for _, m in ipairs(S.msgs) do
+      for i, l in ipairs(ui.wrap(L.hhmm(m.at) .. " " .. m.text, w - 2)) do lines[#lines + 1] = { i > 1 and "      " .. l or l, msgCol(m.text) } end
+    end
+    local rows = h - 2
+    local maxTop = math.max(1, #lines - rows + 1)
+    top = L.clamp(top, 1, maxTop)
+    ui.fill(root, 1, 1, w, h, colors.black)
+    ui.fill(root, 1, 1, w, 1, colors.blue)
+    ui.text(root, 2, 1, ("MESSAGES (%d)"):format(#S.msgs), colors.white, colors.blue)
+    for i = 1, rows do
+      local l = lines[top + i - 1]
+      if l then ui.text(root, 1, 1 + i, l[1], l[2], colors.black) end
+    end
+    if #lines == 0 then ui.text(root, 2, 3, "No messages", colors.gray, colors.black) end
+    -- scroll bar: track in the last column, thumb sized to the visible share
+    ui.fill(root, w, 2, 1, rows, colors.gray)
+    local th = math.max(1, math.floor(rows * math.min(1, rows / math.max(1, #lines))))
+    local ty = 2 + math.floor((rows - th) * (maxTop > 1 and (top - 1) / (maxTop - 1) or 0) + 0.5)
+    ui.fill(root, w, ty, 1, th, colors.lightGray)
+    ui.fill(root, 1, h, w, 1, colors.lightGray)
+    local back = ui.button(root, 1, h, "Back", colors.black, colors.white)
+    local clear = ui.button(root, back.w + 2, h, "Clear", colors.white, colors.red)
+    local ev, a, b, c = os.pullEvent()
+    if ev == "timer" and a == frame then cockpit() frame = os.startTimer(0.5)
+    elseif ev == "mouse_scroll" then top = top + a * 2
+    elseif ev == "key" then
+      if a == keys.up then top = top - 1 elseif a == keys.down then top = top + 1
+      elseif a == keys.pageUp then top = top - rows elseif a == keys.pageDown then top = top + rows
+      elseif a == keys.home then top = 1 elseif a == keys["end"] then top = maxTop
+      elseif a == keys.j or a == keys.backspace or a == keys.q then return end
+    elseif ev == "mouse_click" or ev == "mouse_drag" then
+      if ev == "mouse_click" and ui.hit(back, b, c) then return
+      elseif ev == "mouse_click" and ui.hit(clear, b, c) then S.msgs, top = {}, 1
+      elseif b == w and c >= 2 and c < 2 + rows then top = 1 + math.floor((c - 2) / math.max(1, rows - 1) * (maxTop - 1) + 0.5) end
+    end
+  end
+end
+
 local function ui_loop()
-  if firstRun then if setup() then return "tower" end end
+  if firstRun then if setup() then return "choose" end end
   local frame = os.startTimer(0)
   while true do
     local ev, a, b, c = os.pullEvent()
@@ -712,6 +776,7 @@ local function ui_loop()
       elseif a == keys.h then toggleHold()
       elseif a == keys.b then toggleLand()
       elseif a == keys.p then savePlace()
+      elseif a == keys.j then history()
       elseif a == keys.space then stop()
       elseif a == keys.l then S.latch = not S.latch idle()
       elseif a == keys.m or a == keys.t then if S.heard and os.clock() - S.heard < L.LOST then radio() end
@@ -725,6 +790,8 @@ local function ui_loop()
     elseif ev == "mouse_click" then
       local hit
       for _, ch in ipairs(CH) do if ch.key and ui.hit(B["k" .. ch.id], b, c) then thrust(ch.id, true) hit = true end end
+      if c == select(2, root.getSize()) - 1 and S.unread then S.unread = nil hit = true end -- click the message bar: read
+      if not hit and ui.hit(B.log, b, c) then history() hit = true end
       if hit then
       elseif ui.hit(B.bar, b, c) then setBurner(math.floor((b - B.bar.x + 1) / B.bar.w * 15 + 0.5))
       elseif ui.hit(B.latch, b, c) then S.latch = not S.latch idle()
@@ -738,7 +805,7 @@ local function ui_loop()
       elseif ui.hit(B.land, b, c) then toggleLand()
       elseif ui.hit(B.stop, b, c) then stop()
       elseif ui.hit(B.setup, b, c) then
-        if busy() then say(busy(), colors.magenta) else stop() if setup() then return "tower" end end
+        if busy() then say(busy(), colors.magenta) else stop() if setup() then return "choose" end end
       elseif ui.hit(B.scope, b, c) and S.view then
         local v = S.view
         local pt = L.unscope(v[1], v[2], v[3], v[4], v[5], b, c)

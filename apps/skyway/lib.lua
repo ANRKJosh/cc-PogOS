@@ -219,10 +219,13 @@ function L.chooseRole(root)
     local p = ui.button(root, x, 7, ui.trunc("Pilot", w - x - 2), colors.white, colors.blue)
     ui.text(root, x, 8, ui.trunc("flies a balloon", w - x), colors.gray, colors.lightBlue)
     local tw = ui.button(root, x, 10, ui.trunc("Tower", w - x - 2), colors.white, colors.green)
-    ui.text(root, x, 11, ui.trunc("air traffic control", w - x), colors.gray, colors.lightBlue)
+    ui.text(root, x, 11, ui.trunc("ATC server + desk", w - x), colors.gray, colors.lightBlue)
+    local cs = ui.button(root, x, 13, ui.trunc("Console", w - x - 2), colors.white, colors.gray)
+    ui.text(root, x, 14, ui.trunc("ATC from here/pocket", w - x), colors.gray, colors.lightBlue)
     local _, _, cx, cy = os.pullEvent("mouse_click")
     if ui.hit(p, cx, cy) then return "pilot" end
     if ui.hit(tw, cx, cy) then return "tower" end
+    if ui.hit(cs, cx, cy) then return "console" end
   end
 end
 
