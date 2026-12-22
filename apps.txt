@@ -1,4 +1,4 @@
-commit d27246ea1145cdcb705b54de40c43f83689c8b3b
+commit 4674bed7c5083cdd5365f642e9e17a70ebbcf397
 100644 blob 8b137891791fe96927ad78e64b0aad7bded08bdc	apps/pogtanks/a
 100644 blob e6bd1ce0e18018e464734893dffef26d7b9424f4	apps/pogtanks/gfx.lua
 100644 blob 2ef3ad06774f12cf6799b5554b3be2b51c456a6a	apps/pogtanks/icon.txt
@@ -6,8 +6,8 @@ commit d27246ea1145cdcb705b54de40c43f83689c8b3b
 100644 blob a22f0348daf1b048836b3234bcd32165901f1d09	apps/pogtanks/pogtanks.lua
 100644 blob 8d5abd182ab0e734fc12964b7218b9e3f5a8abc3	apps/pogtanks/sim.lua
 100644 blob 6bb0dbd86153c0b9339a3bac5f15dbe3bafa673f	apps/skyway/icon.txt
-100644 blob 1b8b4e1e951d5da4d395640fbf54d8d1c7a55668	apps/skyway/lib.lua
+100644 blob 2278b0cde3c0940a6c1b4ccce6b54e62aa97dc71	apps/skyway/lib.lua
 100644 blob e18ad68a8f7bfb77711afe0a0b0975764291794b	apps/skyway/name.txt
-100644 blob ee966d5a6a62396dff0b2c7008f01779f35869aa	apps/skyway/pilot.lua
+100644 blob 6c83f24b4b34a926b876d73982404c615e1ed031	apps/skyway/pilot.lua
 100644 blob 850418c2376464dde7b2cce6402764c61f8d1779	apps/skyway/skyway.lua
-100644 blob 54f1b2c058f8d82cbd5a1ae1abf96f2588229788	apps/skyway/tower.lua
+100644 blob 0a5f94f27ae8b56217ce2f782b2d5a5a42aa35cb	apps/skyway/tower.lua
