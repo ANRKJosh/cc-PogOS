@@ -2908,8 +2908,9 @@ if W < 26 or H < 19 then return printError(\"PogOS needs a 26x19 screen or bigge
 local phone = W < 39 -- pocket computer: PogOS Mobile\
 local edition = phone and \"mobile\" or settings.get(\"pogos.edition\", \"home\")\
 os.version = function() return \"PogOS 1.0\" end\
--- Hosting a site or updates: pognet runs from boot, before anyone logs on, so the server is back after a restart.\
-local function hosting() return not phone and (settings.get(\"pogos.web\", false) or settings.get(\"pogos.updateHost\", false)) end\
+-- Hosting a site or updates, or a boot service (pogos.services, e.g. a GPS host): runs from boot, before anyone logs on,\
+-- so the server is back after a restart.\
+local function hosting() return not phone and (settings.get(\"pogos.web\", false) or settings.get(\"pogos.updateHost\", false) or #settings.get(\"pogos.services\", {}) > 0) end\
 \
 local function hash(user, pw) return sha.digest(\"pogos:\" .. user .. \":\" .. pw) end\
 \
@@ -3259,10 +3260,35 @@ local function desktops(first)\
   end\
   local nt = { co = coroutine.create(net.run) }\
   step(nt)\
+  -- Boot services: programs listed in pogos.services (paths), no screen, every non-input event, from before logon.\
+  -- An app adds itself and queues pogos_services to start now; a service ends itself when it is taken off the list.\
+  -- Services see `pogos` as { net, ui } (no desktop: no notify, no user).\
+  local svc = {}\
+  _G.pogosServiceErrors = _G.pogosServiceErrors or {}\
+  local function run(s, ev)\
+    local ok, alive = pcall(step, s, ev)\
+    if not ok then pogosServiceErrors[s.path] = alive end\
+    if not (ok and alive) then svc[s.path] = nil end\
+  end\
+  local function services()\
+    for _, path in ipairs(settings.get(\"pogos.services\", {})) do\
+      if not svc[path] and fs.exists(path) then\
+        local s = { path = path, win = window.create(t, 1, 1, W, H, false), api = { net = net, ui = ui } }\
+        s.co = coroutine.create(function() assert(loadfile(path, nil, setmetatable({}, { __index = _G })))() end)\
+        svc[path], pogosServiceErrors[path] = s, nil\
+        run(s)\
+      end\
+    end\
+  end\
+  services()\
   if first then start(first) else toLogon() end\
   while true do\
     if switching then switching = false toLogon() end\
     local ev = table.pack(os.pullEventRaw())\
+    if not INPUT[ev[1]] then\
+      if ev[1] == \"pogos_services\" then services() end\
+      for _, s in pairs(svc) do run(s, ev) end\
+    end\
     local targets = INPUT[ev[1]] and { logon or active } or { nt, logon, table.unpack(list) }\
     for _, c in pairs(targets) do\
       if not step(c, ev) then\
@@ -4933,15 +4959,19 @@ local function run(o)\
 \
   local function resized(p) p.win.reposition(p.x, p.y + 1, p.w, p.h) resume(p, table.pack(\"term_resize\")) end\
 \
-  local function toggleMax(p)\
-    if p.max then\
-      p.x, p.y, p.w, p.h, p.max = p.max[1], p.max[2], p.max[3], p.max[4], nil\
-    else\
-      p.max = { p.x, p.y, p.w, p.h }\
-      p.x, p.y, p.w, p.h = 1, 1, W, H - 2\
-    end\
+  -- Snap to \"left\" / \"right\" half or \"max\" (whole screen). p.max keeps the size to restore, p.snap the side.\
+  local function snap(p, side)\
+    p.max = p.max or { p.x, p.y, p.w, p.h }\
+    local half = math.ceil(W / 2)\
+    p.x, p.w = side == \"right\" and half + 1 or 1, side == \"max\" and W or side == \"left\" and half or W - half\
+    p.y, p.h, p.snap = 1, H - 2, side\
     resized(p)\
   end\
+  local function unsnap(p)\
+    p.x, p.y, p.w, p.h, p.max, p.snap = p.max[1], p.max[2], p.max[3], p.max[4], nil, nil\
+    resized(p)\
+  end\
+  local function toggleMax(p) if p.max then unsnap(p) else snap(p, \"max\") end end\
 \
   local function minimize(p) p.min = true if focus == p then focus = topWindow() end end\
 \
@@ -5518,7 +5548,7 @@ local function run(o)\
         if x == cl then close(p)\
         elseif x == mx or dbl then toggleMax(p)\
         elseif x == mn then minimize(p)\
-        elseif not p.max then drag = { p = p, mode = \"move\", ox = x - p.x } end\
+        else drag = { p = p, mode = \"move\", ox = x - p.x, x0 = p.x, y0 = p.y } end\
       elseif x == p.x + p.w - 1 and y == p.y + p.h and not p.max then\
         drag = { p = p, mode = \"size\" }\
       else\
@@ -5551,6 +5581,8 @@ local function run(o)\
     end\
     if held[keys.leftAlt] or held[keys.rightAlt] then\
       if k == keys.f4 then if focus then close(focus) end return true end\
+      if focus and (k == keys.left or k == keys.right or k == keys.up) then snap(focus, k == keys.left and \"left\" or k == keys.right and \"right\" or \"max\") return true end\
+      if focus and k == keys.down then if focus.max then unsnap(focus) else minimize(focus) end return true end\
       if k == keys.space then if menu then menu = false else openMenu(\"search\") end return true end\
       if k == keys.tab then\
         for i = 1, #procs do\
@@ -5590,6 +5622,7 @@ local function run(o)\
     attach()\
     W, H = real.getSize()\
     native.reposition(1, 1, W, H, real)\
+    for _, p in ipairs(procs) do if p.snap then snap(p, p.snap) end end\
     buildDesk()\
     dirty = true\
   end\
@@ -5632,6 +5665,11 @@ local function run(o)\
       if drag then\
         local p, x, y = drag.p, ev[3], ev[4]\
         if drag.mode == \"move\" then\
+          if p.max then -- pulling a snapped window loose: back to its own size, still under the pointer\
+            unsnap(p)\
+            drag.ox, drag.x0, drag.y0 = math.min(drag.ox, p.w - 5), p.x, p.y\
+          end\
+          drag.mx = x\
           p.x, p.y = math.max(2 - p.w, math.min(W - 1, x - drag.ox)), math.max(1, math.min(H - 2, y))\
           p.win.reposition(p.x, p.y + 1)\
         else\
@@ -5641,6 +5679,9 @@ local function run(o)\
       elseif capture then forward(capture, \"mouse_drag\", ev[2], ev[3], ev[4])\
       elseif deskDrag then deskDrag.mx, deskDrag.my = ev[3], ev[4] end\
     elseif e == \"mouse_up\" then\
+      if drag and drag.mode == \"move\" and (drag.mx == 1 or drag.mx == W) then\
+        drag.p.x, drag.p.y = drag.x0, drag.y0 -- restoring later puts it back where the drag began\
+        snap(drag.p, drag.mx == 1 and \"left\" or \"right\") end\
       drag = nil\
       if deskDrag and deskDrag.mx then\
         local d = DESK[deskDrag.i]\
@@ -6876,7 +6917,7 @@ term.setBackgroundColour(colours.black)\
 term.clear()\
 term.setCursorPos(1, 1)\
 ",
-["pogos/files.txt"] = "build 2026-12-22 11:21\
+["pogos/files.txt"] = "build 2026-12-22 14:25\
 pog/box.lua f6b24f55cbd42722c34e41a6b0f20004d14b9efadca3589fed5a68e7a183b22a\
 pog/chacha20.lua a334b89415809e80d4bf56589c07dbb7804662516400a8f80c5b493d4a2e0ebd\
 pog/client.lua e94c416e98f82d3c2e65f79ab030bc106cd4f502593aa9a230c0910a8ecdf670\
@@ -6899,13 +6940,13 @@ pogos/apps/store.lua aaca4e24f58a364a925832007e123010ca00e689bbe250ebc00c83aa673
 pogos/apps/taskmgr.lua 90e7ca7e5e075c789672ee423be6b3eeeea3d20b401d7a74ed5fac04809a5767\
 pogos/apps/update.lua 09dc732ba5b9d329a80e1496ee0d74c6676cf0052258cc31a27cf4c8cb9444be\
 pogos/backup.lua eb07d9d53b32f18f6d556f175ed0b2497d81ba88d44d18b8baaebbe295d9fcfd\
-pogos/boot.lua 3bc30a349438c6db8e258ce6b9c31b3139d39f6c34a11110fb4413419c6e843e\
+pogos/boot.lua 8edea30d8f0e96957e6ed8dcdaeadc29689fb64644ffca6efc01795924b4d006\
 pogos/netd.lua 7914a66a48bc6cdf64d7a99b6cceef1d11514cc802c8e903fec626f04be080cc\
 pogos/phone.lua 0bdd6d8ae84d19531245428f7e8887eb9475d5d22bc28925b0ce43329afaebd7\
 pogos/setup.lua 2714470fa464cff094f3119b22f13e099b37087d4e446a1b522dfbac804aba1c\
 pogos/ui.lua f534ea06c0cd84f50a26c059542301f758497faf0d4c8212d0f9cbb132550671\
 pogos/update.lua 98eafd5f519e3ef4bde90e73afa8c475be334ad15fc58be4cc12eb8b15cd91fd\
-pogos/wm.lua 6a4975b8f34b970af665d249a2ab7718a3ad01260c558bdbb0aa178099d1b18c\
+pogos/wm.lua 53edabe2d65ec9eca52a0b6a2e0a1b20f559d3e88d34a17a02f493ec7a05e267\
 pog/page.lua 3aa172afb895617d0c0fa71de6a88e14c0191bbe1805e0b79474301afc364f4b\
 pog/rpc.lua fc1cb7352a5cb02b02c4a9b66cee86c209b8b0a2545c2aea73c7c268e501633c\
 pog/sha256.lua 03e71702708462e97eca3d2b529d980b8773fd37d1c3644a7604a7ceea844f9f\

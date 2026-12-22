@@ -3007,8 +3007,8 @@ end\
 ",
 }
 local roles = {
-  pop = { "pog/sha256.lua", "pog/chacha20.lua", "pog/net.lua", "pog/db.lua", "pop.lua" },
   customer = { "pog/sha256.lua", "pog/chacha20.lua", "pog/net.lua", "pog/client.lua", "pog/rpc.lua", "pog/box.lua", "pog/e2e.lua", "pog/page.lua", "pog/db.lua", "pogsetup.lua", "pogping.lua", "pogbench.lua", "pogweb.lua", "pogserve.lua", "pogbank.lua", "pogmail.lua", "pogfiles.lua", "pogreg.lua", "pogshop.lua", "pogget.lua", "pogsite.lua", "pogchat.lua", "examples/forum.lua" },
+  pop = { "pog/sha256.lua", "pog/chacha20.lua", "pog/net.lua", "pog/db.lua", "pop.lua" },
   dc = { "pog/sha256.lua", "pog/chacha20.lua", "pog/net.lua", "pog/client.lua", "pog/rpc.lua", "pog/box.lua", "pog/e2e.lua", "pog/page.lua", "pog/db.lua", "pogsetup.lua", "pogping.lua", "pogbench.lua", "pogweb.lua", "pogserve.lua", "pogbank.lua", "pogmail.lua", "pogfiles.lua", "pogreg.lua", "pogshop.lua", "pogget.lua", "pogsite.lua", "pogchat.lua", "examples/forum.lua", "pogregd.lua", "pogbankd.lua", "pogmaild.lua", "pogfilesd.lua", "pogsearchd.lua", "pogappsd.lua", "pogsitesd.lua", "pogmarketd.lua", "pogchatd.lua" },
 }
 local SERVICES = { registry = "pogregd", bank = "pogbankd", mail = "pogmaild", files = "pogfilesd", search = "pogsearchd",
@@ -3080,7 +3080,7 @@ if not SERVICES[s] then return print("unknown service " .. s .. ": use " .. tabl
 progs[#progs + 1] = ("%q"):format(SERVICES[s])
 end
 STARTUP.dc = #progs == 1 and ('shell.run("/pog/keep.lua", %s)\n'):format(progs[1]) -- tabs need an advanced computer
-or "for _, p in ipairs({ " .. table.concat(progs, ", ") .. ' }) do multishell.setTitle(shell.openTab("/pog/keep.lua", p), p) end\n'
+or "for _, p in ipairs({ " .. table.concat(progs, ", ") .. ' }) do multishell.setTitle(shell.openTab("/pog/keep.lua " .. p), p) end\n' -- openTab reads only its 1st argument
 end
 if not roles[role] then return print("usage: pognet-setup [customer | pop | dc [" .. table.concat(ALL, " ") .. "] | disk | publish]") end
 for _, p in ipairs(roles[role]) do
