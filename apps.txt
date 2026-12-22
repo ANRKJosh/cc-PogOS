@@ -1,4 +1,4 @@
-commit 5a700a89a8cc9c7ba207b20099f0076cea9dba4c
+commit c3ba19e96fdced8c6e63da53ae6e768a6c62a40e
 100644 blob 8b137891791fe96927ad78e64b0aad7bded08bdc	apps/gpshost/a
 100644 blob e0406f82c63258d4394b90b71d9de2fa3f573655	apps/gpshost/gpsd.lua
 100644 blob 5b4e08e4b61c22a699bcd514e524f94a69585d8f	apps/gpshost/gpshost.lua
@@ -15,6 +15,6 @@ commit 5a700a89a8cc9c7ba207b20099f0076cea9dba4c
 100644 blob 6bb0dbd86153c0b9339a3bac5f15dbe3bafa673f	apps/skyway/icon.txt
 100644 blob 944ed4568b6688f9365e7f1ee733ffbf764ad136	apps/skyway/lib.lua
 100644 blob e18ad68a8f7bfb77711afe0a0b0975764291794b	apps/skyway/name.txt
-100644 blob 8adf0ebe96746c4b68a064b55011b47890edbceb	apps/skyway/pilot.lua
+100644 blob 6dddba0668bc59c114aab0d2efd42f0429a81b65	apps/skyway/pilot.lua
 100644 blob 161d1007343a09d7342771fc9b357d22858d630d	apps/skyway/skyway.lua
 100644 blob b5d3c8ab9da2d1e36fe6b0c9ce6733bfba381543	apps/skyway/tower.lua
