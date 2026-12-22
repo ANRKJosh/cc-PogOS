@@ -3222,11 +3222,11 @@ local function desktops(first)\
   end)\
   local function step(c, ev) -- resume one task with one event; false once it has finished\
     if ev and c.filter and c.filter ~= ev[1] and ev[1] ~= \"terminate\" then return true end\
-    local prev = term.redirect(c.win or t)\
+    local prev = term.redirect(c.term or c.win or t) -- c.term: where the task had redirected itself (e.g. the password box)\
     _G.pogos = c.api\
     local ok, res = coroutine.resume(c.co, table.unpack(ev or {}, 1, ev and ev.n or 0))\
     c.api = c.api or _G.pogos -- the desktop publishes its pogos API on first run\
-    term.redirect(prev)\
+    c.term = term.redirect(prev)\
     if not ok then error(res, 0) end\
     if coroutine.status(c.co) == \"dead\" then c.result = res return false end\
     c.filter = res\
@@ -6917,7 +6917,7 @@ term.setBackgroundColour(colours.black)\
 term.clear()\
 term.setCursorPos(1, 1)\
 ",
-["pogos/files.txt"] = "build 2026-12-22 14:25\
+["pogos/files.txt"] = "build 2026-12-22 15:18\
 pog/box.lua f6b24f55cbd42722c34e41a6b0f20004d14b9efadca3589fed5a68e7a183b22a\
 pog/chacha20.lua a334b89415809e80d4bf56589c07dbb7804662516400a8f80c5b493d4a2e0ebd\
 pog/client.lua e94c416e98f82d3c2e65f79ab030bc106cd4f502593aa9a230c0910a8ecdf670\
@@ -6940,7 +6940,7 @@ pogos/apps/store.lua aaca4e24f58a364a925832007e123010ca00e689bbe250ebc00c83aa673
 pogos/apps/taskmgr.lua 90e7ca7e5e075c789672ee423be6b3eeeea3d20b401d7a74ed5fac04809a5767\
 pogos/apps/update.lua 09dc732ba5b9d329a80e1496ee0d74c6676cf0052258cc31a27cf4c8cb9444be\
 pogos/backup.lua eb07d9d53b32f18f6d556f175ed0b2497d81ba88d44d18b8baaebbe295d9fcfd\
-pogos/boot.lua 8edea30d8f0e96957e6ed8dcdaeadc29689fb64644ffca6efc01795924b4d006\
+pogos/boot.lua 75ad9f50523fb745f9dfff9d8768cfc22427c0e51d8696c1a1b118f8a5766b5b\
 pogos/netd.lua 7914a66a48bc6cdf64d7a99b6cceef1d11514cc802c8e903fec626f04be080cc\
 pogos/phone.lua 0bdd6d8ae84d19531245428f7e8887eb9475d5d22bc28925b0ce43329afaebd7\
 pogos/setup.lua 2714470fa464cff094f3119b22f13e099b37087d4e446a1b522dfbac804aba1c\
