@@ -3007,8 +3007,8 @@ end\
 ",
 }
 local roles = {
-  customer = { "pog/sha256.lua", "pog/chacha20.lua", "pog/net.lua", "pog/client.lua", "pog/rpc.lua", "pog/box.lua", "pog/e2e.lua", "pog/page.lua", "pog/db.lua", "pogsetup.lua", "pogping.lua", "pogbench.lua", "pogweb.lua", "pogserve.lua", "pogbank.lua", "pogmail.lua", "pogfiles.lua", "pogreg.lua", "pogshop.lua", "pogget.lua", "pogsite.lua", "pogchat.lua", "examples/forum.lua" },
   pop = { "pog/sha256.lua", "pog/chacha20.lua", "pog/net.lua", "pog/db.lua", "pop.lua" },
+  customer = { "pog/sha256.lua", "pog/chacha20.lua", "pog/net.lua", "pog/client.lua", "pog/rpc.lua", "pog/box.lua", "pog/e2e.lua", "pog/page.lua", "pog/db.lua", "pogsetup.lua", "pogping.lua", "pogbench.lua", "pogweb.lua", "pogserve.lua", "pogbank.lua", "pogmail.lua", "pogfiles.lua", "pogreg.lua", "pogshop.lua", "pogget.lua", "pogsite.lua", "pogchat.lua", "examples/forum.lua" },
   dc = { "pog/sha256.lua", "pog/chacha20.lua", "pog/net.lua", "pog/client.lua", "pog/rpc.lua", "pog/box.lua", "pog/e2e.lua", "pog/page.lua", "pog/db.lua", "pogsetup.lua", "pogping.lua", "pogbench.lua", "pogweb.lua", "pogserve.lua", "pogbank.lua", "pogmail.lua", "pogfiles.lua", "pogreg.lua", "pogshop.lua", "pogget.lua", "pogsite.lua", "pogchat.lua", "examples/forum.lua", "pogregd.lua", "pogbankd.lua", "pogmaild.lua", "pogfilesd.lua", "pogsearchd.lua", "pogappsd.lua", "pogsitesd.lua", "pogmarketd.lua", "pogchatd.lua" },
 }
 local SERVICES = { registry = "pogregd", bank = "pogbankd", mail = "pogmaild", files = "pogfilesd", search = "pogsearchd",
@@ -3016,7 +3016,8 @@ apps = "pogappsd", sites = "pogsitesd", market = "pogmarketd", chat = "pogchatd"
 local ALL = { "registry", "bank", "mail", "files", "search", "apps", "sites", "market", "chat" }
 local APPS = 'if fs.isDir("/apps") then for _, d in ipairs(fs.list("/apps")) do shell.setPath(shell.path() .. ":/apps/" .. d) end end\n'
 .. 'if settings.get("pog.autoupdate") ~= "off" and settings.get("pog.user") and not (fs.exists("/startup/pognet.lua") and fs.open("/startup/pognet.lua", "r").readAll():find("pogappsd")) then shell.run("pogget update") end\n' -- the store\'s own computer: not up yet, publish updates it
-local STARTUP = { pop = 'shell.run("pop")\n' }
+local KEEP = 'local p = ...\nwhile true do\n  shell.run(p)\n  print(p .. " stopped: starting again in 5 s (Ctrl+T now to stop)")\n  sleep(5)\nend\n'
+local STARTUP = { pop = 'shell.run("/pog/keep.lua", "pop")\n' }
 local NEXT = {
 customer = { "Next: run pogsetup. Then try pogweb, pogchat, pogget, pogbank, pogmail.",
 "Host a site: pages in /srv/www, then pogserve (or pogsite push). Forum example: /examples/forum.lua" },
@@ -3078,8 +3079,8 @@ for _, s in ipairs(svc) do
 if not SERVICES[s] then return print("unknown service " .. s .. ": use " .. table.concat(ALL, ", ")) end
 progs[#progs + 1] = ("%q"):format(SERVICES[s])
 end
-STARTUP.dc = #progs == 1 and ("shell.run(%s)\n"):format(progs[1])
-or "for _, p in ipairs({ " .. table.concat(progs, ", ") .. " }) do multishell.setTitle(shell.openTab(p), p) end\n"
+STARTUP.dc = #progs == 1 and ('shell.run("/pog/keep.lua", %s)\n'):format(progs[1]) -- tabs need an advanced computer
+or "for _, p in ipairs({ " .. table.concat(progs, ", ") .. ' }) do multishell.setTitle(shell.openTab("/pog/keep.lua", p), p) end\n'
 end
 if not roles[role] then return print("usage: pognet-setup [customer | pop | dc [" .. table.concat(ALL, " ") .. "] | disk | publish]") end
 for _, p in ipairs(roles[role]) do
@@ -3090,6 +3091,9 @@ end
 if STARTUP[role] then
 local f = fs.open("/startup/pognet.lua", "w")
 f.write(STARTUP[role])
+f.close()
+f = fs.open("/pog/keep.lua", "w")
+f.write(KEEP)
 f.close()
 end
 if role ~= "pop" then

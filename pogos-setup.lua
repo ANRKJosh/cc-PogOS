@@ -2908,6 +2908,8 @@ if W < 26 or H < 19 then return printError(\"PogOS needs a 26x19 screen or bigge
 local phone = W < 39 -- pocket computer: PogOS Mobile\
 local edition = phone and \"mobile\" or settings.get(\"pogos.edition\", \"home\")\
 os.version = function() return \"PogOS 1.0\" end\
+-- Hosting a site or updates: pognet runs from boot, before anyone logs on, so the server is back after a restart.\
+local function hosting() return not phone and (settings.get(\"pogos.web\", false) or settings.get(\"pogos.updateHost\", false)) end\
 \
 local function hash(user, pw) return sha.digest(\"pogos:\" .. user .. \":\" .. pw) end\
 \
@@ -3054,11 +3056,13 @@ end\
 local function bsod(err)\
   ui.fill(t, 1, 1, W, H, colors.blue)\
   local lines = ui.wrap(\"A problem has been detected and PogOS has been shut down to prevent damage to your computer.\\n\\n\"\
-    .. tostring(err) .. \"\\n\\nIf this is the first time you've seen this Stop error screen, restart your computer.\\n\\nPress any key to restart.\", W - 2)\
+    .. tostring(err) .. \"\\n\\nIf this is the first time you've seen this Stop error screen, restart your computer.\\n\\nPress any key to restart.\"\
+    .. (hosting() and \" Restarting by itself in 30 seconds.\" or \"\"), W - 2)\
   for i, l in ipairs(lines) do ui.text(t, 2, i + 1, l, colors.white, colors.blue) end\
   settings.set(\"pogos.crashed\", true) -- ScanDisk runs on the next boot\
   settings.save()\
-  os.pullEvent(\"key\")\
+  local timer = hosting() and os.startTimer(30) -- nobody may be there to press a key\
+  repeat local ev, a = os.pullEvent() until ev == \"key\" or (ev == \"timer\" and a == timer)\
   os.reboot()\
 end\
 \
@@ -3207,10 +3211,14 @@ end\
 -- The one on screen (or the welcome screen) gets keyboard and mouse; all get the rest (timers, network).\
 -- They share one pognet login: a second login would replace the first at the POP.\
 -- Returns \"logoff\" when the last user logs off, or \"shutdown\" / \"restart\".\
+-- first nil: start at the logon screen and go back to it when the last user logs off (hosting keeps running).\
 local INPUT = { mouse_click = true, mouse_up = true, mouse_drag = true, mouse_scroll = true, key = true, key_up = true, char = true, paste = true, file_transfer = true, terminate = true }\
 local function desktops(first)\
   local list, active, logon, switching = {}, nil, nil, false\
-  local net = require(\"pogos.netd\")(function(...) if active and active.api then active.api.notify(...) end end)\
+  local held = {} -- balloons from before anyone logged on (or while at the logon screen), shown on the next desktop\
+  local net = require(\"pogos.netd\")(function(...)\
+    if active and active.api then active.api.notify(...) else held[#held + 1] = table.pack(...) end\
+  end)\
   local function step(c, ev) -- resume one task with one event; false once it has finished\
     if ev and c.filter and c.filter ~= ev[1] and ev[1] ~= \"terminate\" then return true end\
     local prev = term.redirect(c.win or t)\
@@ -3222,6 +3230,10 @@ local function desktops(first)\
     if coroutine.status(c.co) == \"dead\" then c.result = res return false end\
     c.filter = res\
     return true\
+  end\
+  local function unhold(s)\
+    for _, b in ipairs(held) do s.api.notify(table.unpack(b, 1, b.n)) end\
+    held = {}\
   end\
   local function show(s)\
     for _, x in ipairs(list) do x.win.setVisible(x == s) end\
@@ -3236,6 +3248,7 @@ local function desktops(first)\
     list[#list + 1] = s\
     show(s)\
     step(s)\
+    unhold(s)\
   end\
   local function toLogon()\
     show(nil)\
@@ -3246,7 +3259,7 @@ local function desktops(first)\
   end\
   local nt = { co = coroutine.create(net.run) }\
   step(nt)\
-  start(first)\
+  if first then start(first) else toLogon() end\
   while true do\
     if switching then switching = false toLogon() end\
     local ev = table.pack(os.pullEventRaw())\
@@ -3261,11 +3274,11 @@ local function desktops(first)\
           settings.save()\
           local back\
           for _, s in ipairs(list) do if s.user == c.result then back = s end end\
-          if back then show(back) back.win.redraw() else start(c.result) end\
+          if back then show(back) back.win.redraw() unhold(back) else start(c.result) end\
         else -- a desktop finished\
           if c.result == \"shutdown\" or c.result == \"restart\" then return c.result end -- shortcut: other users' unsaved work goes too; XP warned first\
           for i, s in ipairs(list) do if s == c then table.remove(list, i) end end\
-          if #list == 0 then return \"logoff\" end\
+          if #list == 0 and first then return \"logoff\" end\
           if active == c then toLogon() end\
         end\
       end\
@@ -3298,6 +3311,11 @@ local function main()\
   ui.palette(t)\
   if mode == \"normal\" then bootLogo() end\
   while true do\
+    if mode == \"normal\" and hosting() then\
+      local r = desktops()\
+      if r == \"restart\" then status(\"PogOS is restarting...\") sleep(0.5) os.reboot() end\
+      break\
+    end\
     local user, err = pickUser()\
     if err then return printError(err) end\
     if not user then break end\
@@ -6858,7 +6876,7 @@ term.setBackgroundColour(colours.black)\
 term.clear()\
 term.setCursorPos(1, 1)\
 ",
-["pogos/files.txt"] = "build 2026-12-22 11:13\
+["pogos/files.txt"] = "build 2026-12-22 11:21\
 pog/box.lua f6b24f55cbd42722c34e41a6b0f20004d14b9efadca3589fed5a68e7a183b22a\
 pog/chacha20.lua a334b89415809e80d4bf56589c07dbb7804662516400a8f80c5b493d4a2e0ebd\
 pog/client.lua e94c416e98f82d3c2e65f79ab030bc106cd4f502593aa9a230c0910a8ecdf670\
@@ -6881,7 +6899,7 @@ pogos/apps/store.lua aaca4e24f58a364a925832007e123010ca00e689bbe250ebc00c83aa673
 pogos/apps/taskmgr.lua 90e7ca7e5e075c789672ee423be6b3eeeea3d20b401d7a74ed5fac04809a5767\
 pogos/apps/update.lua 09dc732ba5b9d329a80e1496ee0d74c6676cf0052258cc31a27cf4c8cb9444be\
 pogos/backup.lua eb07d9d53b32f18f6d556f175ed0b2497d81ba88d44d18b8baaebbe295d9fcfd\
-pogos/boot.lua c672cb9e0913a6e745f5d2740732a9399eff7516127ee76566594a7ff84a2382\
+pogos/boot.lua 3bc30a349438c6db8e258ce6b9c31b3139d39f6c34a11110fb4413419c6e843e\
 pogos/netd.lua 7914a66a48bc6cdf64d7a99b6cceef1d11514cc802c8e903fec626f04be080cc\
 pogos/phone.lua 0bdd6d8ae84d19531245428f7e8887eb9475d5d22bc28925b0ce43329afaebd7\
 pogos/setup.lua 2714470fa464cff094f3119b22f13e099b37087d4e446a1b522dfbac804aba1c\
