@@ -3,10 +3,16 @@ local ui = pogos.ui
 local L = {}
 
 -- Messages over pognet (the network vouches for the sender's address, so nobody can pose as the tower):
---   pilot -> tower { sky = "pos", call, x, y, z, alt, gs, hdg, vs, thr, req, bypass }        every L.EVERY s
---   tower -> pilot { sky = "atc", state, reason, by, tower = { x, y, z }, traffic = { { call, x, y, z, alt, hdg, gs, state } } }
+--   pilot -> tower { sky = "pos", call, x, y, z, alt, gs, hdg, vs, thr, req, bypass, ap = { x, z, alt, forced, arrived }, ctl }
+--                  every L.EVERY s
+--                  also land (descending), zone (inside that no-fly zone)
+--   tower -> pilot { sky = "atc", state, reason, by, tower = { x, y, z }, traffic = { { call, x, y, z, alt, hdg, gs, state } },
+--                    pads = { { name, x, z } }, zones = { { name, x, z, r } } }
+--   tower -> pilot { sky = "route", x, z, alt, land, force, reason } (offer, or forced with a reason) | { sky = "route", cancel = true }
+--   tower -> pilot { sky = "ctl", fwd, back, left, right, thr } at least every L.CTL s while the tower flies | { sky = "ctl", off = true }
 --   either way     { sky = "msg", text }
 L.EVERY, L.LOST = 2, 10 -- seconds between reports; seconds without a tower reply before the link is lost
+L.CTL = 1 -- tower control keepalive; the pilot drops control (props stop) after 3 missed
 
 L.STATE = { -- label, colour
   cleared = { "CLEARED", colors.lime }, pending = { "STANDBY", colors.orange }, grounded = { "GROUNDED", colors.red },
@@ -27,16 +33,73 @@ function L.heading(dx, dz) return math.deg(atan2(dx, -dz)) % 360 end
 local DIRS = { "N", "NE", "E", "SE", "S", "SW", "W", "NW" }
 function L.compass(deg) return DIRS[math.floor((deg + 22.5) / 45) % 8 + 1] end
 
+-- "x z" or "x y z" (F3 order; y = altitude target) -> x, y or nil, z. nil if neither.
+function L.coords(s)
+  local n = {}
+  for v in tostring(s or ""):gmatch("%-?%d+%.?%d*") do n[#n + 1] = L.num(v) end
+  if #n == 2 and n[1] and n[2] then return math.floor(n[1]), nil, math.floor(n[2]) end
+  if #n == 3 and n[1] and n[2] and n[3] then return math.floor(n[1]), math.floor(n[2]), math.floor(n[3]) end
+end
+
+-- Places: lower-case names, letters/digits/-/_ up to 12.
+function L.name(s) s = tostring(s or ""):lower():gsub("[^%w%-_]", "") return s:sub(1, 12) end
+
+-- Where to fly: "x z", "x y z" or a place name from `places` (name -> { x, z }), optionally ending in "land";
+-- "land" alone = land here. -> { x, z, alt, land, name } ({ land = true } for here), or nil.
+function L.dest(s, places)
+  s = tostring(s or ""):lower()
+  local body = s:match("^(.-)%s*land%s*$")
+  if body then s = body end
+  if not s:match("%S") then return body and { land = true } or nil end
+  local x, y, z = L.coords(s)
+  if x then return { x = x, z = z, alt = y, land = body and true } end
+  local p = places and places[L.name(s)]
+  if p then return { x = p.x, z = p.z, land = body and true, name = L.name(s) } end
+end
+
+-- The first zone { name, x, z, r } that (x, z) is inside, or nil.
+function L.inZone(zones, x, z)
+  for _, o in ipairs(zones or {}) do
+    if (x - o.x) ^ 2 + (z - o.z) ^ 2 < o.r * o.r then return o end
+  end
+end
+
+-- Sanitised pads and zones from the network.
+function L.places(list, n, zone)
+  local out = {}
+  for _, o in ipairs(type(list) == "table" and list or {}) do
+    if #out >= n then break end
+    local r = zone and L.num(type(o) == "table" and o.r)
+    if type(o) == "table" and L.num(o.x) and L.num(o.z) and L.name(o.name) ~= "" and (not zone or r and r >= 1 and r <= 5000) then
+      out[#out + 1] = { name = L.name(o.name), x = o.x, z = o.z, r = r }
+    end
+  end
+  return out
+end
+
+-- A note on an attached speaker, if any (alerts).
+function L.beep(pitch)
+  local sp = peripheral.find("speaker")
+  if sp then os.queueEvent("pogos_duck", 1.5) pcall(sp.playNote, "bell", 3, pitch or 18) end -- Media Player drops to 1/4 meanwhile
+end
+
 function L.hhmm(ms) return os.date("%H:%M", math.floor(ms / 1000)) end
 
 -- Round radar scope filling (x, y, w, h), north up. o: cx, cz (world centre), range (blocks to the rim),
--- sweep (radians or nil), blips { { x, z, col = blit char, label, lcol, me, dot } }.
+-- sweep (radians or nil), blips { { x, z, col = blit char, label, lcol, me, dot } }, zones { { x, z, r, name } } (red rings).
 -- Off-scope blips sit on the rim. Returns { { sx, sy, blip } } in screen cells, for clicks.
 function L.scope(t, x, y, w, h, o)
   local pw, ph = w * 2, h * 3
   local R = math.floor(math.min(pw, ph) / 2) - 1
   local mx, my = (pw + 1) / 2, (ph + 1) / 2
   local k, dots, labels, cells = R / o.range, {}, {}, {}
+  local rings = {}
+  for _, z in ipairs(o.zones or {}) do
+    local zx, zy = mx + (z.x - o.cx) * k, my + (z.z - o.cz) * k
+    rings[#rings + 1] = { zx, zy, z.r * k }
+    local d = math.sqrt((zx - mx) ^ 2 + (zy - my) ^ 2)
+    if z.name and d < R - 2 then labels[#labels + 1] = { x + math.ceil(zx / 2) - 1, y + math.ceil(zy / 3) - 1, z.name, colors.red } end
+  end
   for _, b in ipairs(o.blips) do
     local dx, dz = (b.x - o.cx) * k, (b.z - o.cz) * k
     local d = math.sqrt(dx * dx + dz * dz)
@@ -57,6 +120,10 @@ function L.scope(t, x, y, w, h, o)
     local d = math.sqrt(dx * dx + dy * dy)
     if d > R + 0.5 then return "f" end
     if d > R - 0.5 then return "7" end
+    for _, g in ipairs(rings) do
+      local e = math.sqrt((px - g[1]) ^ 2 + (py - g[2]) ^ 2)
+      if math.abs(e - g[3]) < 0.6 or e < g[3] and (px + py) % 4 == 0 then return "e" end
+    end
     if sw then
       local lag = (sw - atan2(dx, -dy)) % TAU
       if lag < 0.12 then return "5" end
@@ -73,6 +140,17 @@ function L.scope(t, x, y, w, h, o)
   return cells
 end
 
+-- World x, z under a click on a scope drawn with the same (x, y, w, h, o); nil outside the ring.
+function L.unscope(x, y, w, h, o, cx, cy)
+  local pw, ph = w * 2, h * 3
+  local R = math.floor(math.min(pw, ph) / 2) - 1
+  local px, py = (cx - x) * 2 + 1.5, (cy - y) * 3 + 2
+  local dx, dy = px - (pw + 1) / 2, py - (ph + 1) / 2
+  if dx * dx + dy * dy > R * R then return end
+  local k = R / o.range
+  return { x = math.floor(o.cx + dx / k + 0.5), z = math.floor(o.cz + dy / k + 0.5) }
+end
+
 -- The nearest scope blip to a click within 2 cells, or nil.
 function L.pick(cells, cx, cy)
   local best, bd
@@ -81,6 +159,29 @@ function L.pick(cells, cx, cy)
     if d <= 2 and (not bd or d < bd) then best, bd = c[3], d end
   end
   return best
+end
+
+-- The cockpit monitor: setting skyway.monitor (a monitor name, "" = none), else the first monitor PogOS isn't
+-- drawing its desktop on. Text scale 0.5 for a finer radar.
+function L.monitor()
+  local want = settings.get("skyway.monitor")
+  if want == "" then return end
+  local os_ = settings.get("pogos.display")
+  local m = want and peripheral.wrap(want) or peripheral.find("monitor", function(n) return n ~= os_ end)
+  if m and m.setTextScale then pcall(m.setTextScale, 0.5) return m end
+end
+
+-- Big radar on a monitor: a title bar, the scope, then lines { { text, colour } } underneath.
+function L.cockpit(m, title, tcol, o, lines)
+  local w, h = m.getSize()
+  local sh = h - 1 - #lines
+  if sh < 4 then return end
+  ui.fill(m, 1, 1, w, h, colors.black)
+  ui.fill(m, 1, 1, w, 1, tcol)
+  ui.text(m, 2, 1, ui.trunc(title, w - 2), colors.white, tcol)
+  local sw = math.min(w, math.floor(sh * 1.5 + 0.5))
+  L.scope(m, math.floor((w - sw) / 2) + 1, 2, sw, sh, o)
+  for i, l in ipairs(lines) do ui.text(m, 1, 1 + sh + i, ui.trunc(l[1], w), l[2] or colors.white, colors.black) end
 end
 
 -- A striped hot air balloon on a sky: pixel colour at (px, py) of a picture w x h pixels.
