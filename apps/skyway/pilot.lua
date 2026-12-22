@@ -20,10 +20,12 @@ local SIDES = { "top", "bottom", "left", "right", "front", "back" }
 local KEYMAP = { [keys.w] = "fwd", [keys.s] = "back", [keys.a] = "left", [keys.d] = "right" }
 local OPP = { fwd = "back", back = "fwd", left = "right", right = "left" }
 local RANGES = { 32, 64, 128, 256, 512, 1024, 2048 }
--- shortcut: untuned altitude-hold gains (throttle/s per metre off target, per m/s of climb); retune if it bobs.
-local KI, KD = 0.08, 1.5
--- shortcut: auto-land descends at LAND_VS m/s, throttle/s per m/s off it = KV; retune if it lands hard or hovers.
-local LAND_VS, KV = -0.8, 1
+-- Altitude hold and auto-land: a burner change takes seconds to become lift, so chasing height directly overshoots.
+-- Instead they steer climb rate: burner = hover burner (trim, learned slowly, kept in skyway.trim) + KV per m/s off.
+-- shortcut: gains guessed for a laggy 4-burner balloon (no in-game tuning yet); retune if it bobs or is sluggish.
+local VS_K, VS_MAX = 0.15, 1.5 -- wanted climb: m/s per metre off the hold height, capped
+local KV, KV_MAX, TRIM_K = 3, 5, 0.1 -- burner per m/s off; most it strays from trim; trim creep per m/s per tick
+local LAND_VS = -0.6 -- auto-land descent, m/s
 
 local function defaults(list, out)
   local used = {}
@@ -230,17 +232,33 @@ local function tick()
     end
     if S.alert then L.beep(24) end
   end
-  if S.land and not S.remote and S.alt then
+  local function climb(want)
     local vs = S.vs or 0
-    S.thr = L.clamp(S.thr + (LAND_VS - vs) * KV * 0.5, 0, 15)
-    S.land.calm = S.thr < 0.5 and math.abs(vs) < 0.1 and S.land.calm + 0.5 or 0
-    if S.land.calm >= 5 then -- burner idle and not moving for 5 s: down
+    S.trim = L.clamp((S.trim or settings.get("skyway.trim") or S.thr) + (want - vs) * TRIM_K, 0, 15)
+    S.thr = L.clamp(S.trim + L.clamp((want - vs) * KV, -KV_MAX, KV_MAX), 0, 15)
+  end
+  if S.land and not S.remote and S.alt then
+    S.held = nil
+    local vs = S.vs or 0
+    climb(LAND_VS)
+    if vs < -0.3 then S.land.sank = true end
+    -- down: not moving for 5 s after sinking (or with the burner idle)
+    S.land.calm = (S.thr < 0.5 or S.land.sank) and math.abs(vs) < 0.1 and S.land.calm + 0.5 or 0
+    if S.land.calm >= 5 then
       S.land, S.thr, S.on = nil, 0, {}
       S.ap = nil
       addMsg("Landed")
       L.beep(12)
     end
-  elseif S.hold and S.alt then S.thr = L.clamp(S.thr + (KI * (S.hold - S.alt) - KD * (S.vs or 0)) * 0.5, 0, 15) end
+  elseif S.hold and S.alt then
+    local err = S.hold - S.alt
+    climb(math.abs(err) < 0.5 and 0 or L.clamp(err * VS_K, -VS_MAX, VS_MAX))
+    S.held = S.held or os.clock()
+    if os.clock() - S.held > 30 and math.abs(err) < 1 and math.abs(S.vs or 0) < 0.1 then -- steady: remember the hover burner
+      settings.set("skyway.trim", math.floor(S.trim * 10 + 0.5) / 10) settings.save()
+      S.held = os.clock()
+    end
+  elseif S.trim then S.trim, S.held = nil, nil end
   if cfg.atc ~= "" and n % (L.EVERY * 2) == 1 then
     local p = S.pos and not S.pos.stale and S.pos or {}
     pogos.net.send(cfg.atc, { sky = "pos", call = cfg.call, x = p.x, y = p.y, z = p.z, alt = S.alt, gs = S.gs, hdg = S.hdg,
@@ -522,12 +540,14 @@ local function setup()
     
     b.mode = ui.button(root, 12, 4, cfg.twin and "Twin props" or "4 clutches", colors.black, colors.white)
     ui.text(root, 2, 4, "Steering", colors.gray, colors.black)
+    local uses = {} -- one redstone side = one signal: two outputs on it move together
+    for _, c in ipairs(outs()) do local tg = cfg.out[c.id] or "" if tg ~= "" then uses[tg] = (uses[tg] or 0) + 1 end end
     for i, c in ipairs(outs()) do
       local y = 4 + i
       if y > h - 2 then break end
       b["n" .. i] = ui.button(root, 1, y, ui.trunc(c.name .. (c.key and " " .. c.key or ""), 9), colors.white, colors.black)
       local tg = cfg.out[c.id] or ""
-      local note = tg ~= "" and not tg:find(":") and peripheral.isPresent(tg) and " (" .. peripheral.getType(tg) .. ")" or ""
+      local note = tg ~= "" and not tg:find(":") and peripheral.isPresent(tg) and " (" .. peripheral.getType(tg) .. ")" or (uses[tg] or 0) > 1 and " (shared)" or ""
       b["t" .. i] = ui.button(root, 12, y, ui.trunc((tg == "" and "off" or tg) .. note, w - 20), note ~= "" and colors.red or colors.black, colors.lightGray)
       if c.id ~= "burner" then b["i" .. i] = ui.button(root, w - 5, y, "INV", cfg.inv[c.id] and colors.black or colors.lightGray, cfg.inv[c.id] and colors.yellow or colors.gray) end
     end
