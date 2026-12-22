@@ -1206,6 +1206,7 @@ while true do\
 end\
 ",
 ["pogos/apps/files.lua"] = "-- Files: browse the computer. files.lua [folder]. Deleting moves to the Recycle Bin (/.trash).\
+-- Right-click a file or empty space for a menu. F2 renames, Ctrl+C / Ctrl+V copy and paste, Delete deletes.\
 local ui = pogos.ui\
 local root = term.current()\
 local TRASH = \".trash\"\
@@ -1213,6 +1214,7 @@ local ORIGINS = \".trash/.origins\" -- name in the bin -> where it was deleted f
 local dir = fs.combine((...) or \"/\")\
 local entries, sel, scroll, msg = {}, nil, 0, nil\
 local lastClick = { t = -1 }\
+local menu, clip, held = nil, nil, {} -- menu: the open right-click menu { x, y, items = { { label, action } } }; clip: a copied path\
 \
 local function load()\
   entries, sel, scroll = {}, nil, 0\
@@ -1241,8 +1243,10 @@ local function draw()\
     buttons[#buttons].action = action\
     x = x + #label + 2\
   end\
+  local narrow = w < 39\
   btn(\"\\24 Up\", \"up\")\
-  if dir == TRASH then btn(\"Restore\", \"restore\") btn(\"Empty bin\", \"empty\") else btn(\"New folder\", \"mkdir\") btn(\"Delete\", \"delete\") end\
+  if dir == TRASH then btn(\"Restore\", \"restore\") btn(\"Empty bin\", \"empty\")\
+  else btn(narrow and \"Folder\" or \"New folder\", \"mkdir\") btn(narrow and \"File\" or \"New file\", \"touch\") btn(narrow and \"Del\" or \"Delete\", \"delete\") end\
   ui.fill(root, 1, 2, w, 1, colors.lightGray)\
   ui.text(root, 1, 2, \"Address\", colors.gray, colors.lightGray)\
   ui.fill(root, 9, 2, w - 9, 1, colors.white)\
@@ -1262,6 +1266,11 @@ local function draw()\
   end\
   ui.fill(root, 1, h, w, 1, colors.lightGray)\
   ui.text(root, 2, h, ui.trunc(msg or (#entries .. \" object(s)\" .. (fs.isReadOnly(dir) and \", read-only\" or \"\")), w - 2), colors.black, colors.lightGray)\
+  if menu then\
+    local labels = {}\
+    for i, it in ipairs(menu.items) do labels[i] = it[1] end\
+    menu.rects = ui.menu(root, menu.x, menu.y, labels)\
+  end\
 end\
 \
 local function origins()\
@@ -1286,11 +1295,24 @@ local function open(e)\
   else pogos.run(\"notepad\", \"/\" .. e.path) end\
 end\
 \
-local function ask(prompt)\
+local function ask(prompt, default)\
   local w, h = root.getSize()\
   ui.fill(root, 1, h, w, 1, colors.lightGray)\
   ui.text(root, 2, h, prompt, colors.black, colors.lightGray)\
-  return ui.input(root, #prompt + 3, h, w - #prompt - 3)\
+  return ui.input(root, #prompt + 3, h, w - #prompt - 3, { default = default })\
+end\
+\
+local function pick(name) for i, x in ipairs(entries) do if x.name == name then sel = i end end end\
+\
+-- A name a new file or a pasted copy can take here: name, else \"Copy of name\", \"Copy (2) of name\", ...\
+local function freeName(name, copy)\
+  local n, try = 1, name\
+  while fs.exists(fs.combine(dir, try)) do\
+    if not copy then return nil end\
+    try = (n == 1 and \"Copy of \" or (\"Copy (%d) of \"):format(n)) .. name\
+    n = n + 1\
+  end\
+  return try\
 end\
 \
 local function run(action)\
@@ -1304,6 +1326,34 @@ local function run(action)\
       load()\
       if not ok then msg = err end\
     end\
+  elseif action == \"touch\" then\
+    local name = ask(\"File name:\", \"New Text Document.txt\")\
+    if not name or name == \"\" then return end\
+    if not freeName(name) then msg = name .. \" already exists\" return end\
+    local ok, err = pcall(function() local f = assert(fs.open(fs.combine(dir, name), \"w\")) f.close() end)\
+    load()\
+    if ok then pick(name) msg = \"Created \" .. name else msg = err end\
+  elseif action == \"rename\" and e then\
+    local name = ask(\"Rename to:\", e.name)\
+    if not name or name == \"\" or name == e.name then return end\
+    if name:find(\"[/\\\\]\") then msg = \"Names can't have / or \\\\ in them\" return end\
+    if fs.exists(fs.combine(dir, name)) then msg = name .. \" already exists\" return end\
+    local ok, err = pcall(fs.move, e.path, fs.combine(dir, name))\
+    load()\
+    if ok then pick(name) msg = \"Renamed to \" .. name else msg = err end\
+  elseif action == \"copy\" and e then\
+    clip, msg = e.path, \"Copied \" .. e.name .. \": right-click a folder's empty space to paste\"\
+  elseif action == \"paste\" and clip then\
+    if not fs.exists(clip) then clip, msg = nil, \"The copied file is gone\" return end\
+    local name = freeName(fs.getName(clip), true)\
+    if (fs.combine(dir, name) .. \"/\"):sub(1, #clip + 1) == clip .. \"/\" then msg = \"Can't paste a folder into itself\" return end\
+    local ok, err = pcall(fs.copy, clip, fs.combine(dir, name))\
+    load()\
+    if ok then pick(name) msg = \"Pasted \" .. name else msg = err end\
+  elseif action == \"desktop\" and e then\
+    local ok, err = pogos.addShortcut(\"/\" .. e.path)\
+    msg = ok and (\"Added \" .. e.name .. \" to the desktop\") or err\
+  elseif action == \"open\" and e then open(e)\
   elseif action == \"delete\" and e then\
     local ok, err = pcall(function()\
       fs.makeDir(TRASH)\
@@ -1341,7 +1391,24 @@ while true do\
   local ev, a, x, y = os.pullEvent()\
   local _, h = root.getSize()\
   if ev == \"mouse_click\" or ev == \"key\" then msg = nil end -- a message stays until the next action\
-  if ev == \"mouse_click\" then\
+  if ev == \"key\" then held[a] = true elseif ev == \"key_up\" then held[a] = nil end\
+  local ctrl = held[keys.leftCtrl] or held[keys.rightCtrl]\
+  if ev == \"mouse_click\" and menu then -- a click anywhere closes the menu; on an item, runs it\
+    local m = menu\
+    menu = nil\
+    for i, r in ipairs(m.rects or {}) do if ui.hit(r, x, y) then run(m.items[i][2]) end end\
+  elseif ev == \"mouse_click\" and a == 2 and y >= 3 and y < h then -- right-click: a menu for the file, or for the folder\
+    local i = y - 2 + scroll\
+    sel = entries[i] and i or nil\
+    local items\
+    if dir == TRASH then items = sel and { { \"Restore\", \"restore\" }, { \"Delete forever\", \"purge\" } } or { { \"Empty bin\", \"empty\" } }\
+    elseif sel then items = { { \"Open\", \"open\" }, { \"Rename\", \"rename\" }, { \"Copy\", \"copy\" }, { \"Delete\", \"delete\" }, { \"Add to desktop\", \"desktop\" } }\
+    else\
+      items = { { \"New file\", \"touch\" }, { \"New folder\", \"mkdir\" } }\
+      if clip then items[3] = { \"Paste \" .. ui.trunc(fs.getName(clip), 14), \"paste\" } end\
+    end\
+    menu = { x = x, y = y, items = items }\
+  elseif ev == \"mouse_click\" then\
     local hitButton\
     for _, b in ipairs(buttons) do if ui.hit(b, x, y) then hitButton = b end end\
     if hitButton then run(hitButton.action)\
@@ -1362,7 +1429,10 @@ while true do\
     elseif a == keys.down then sel = math.min(#entries, (sel or 0) + 1)\
     elseif a == keys.enter and sel then open(entries[sel])\
     elseif a == keys.backspace then run(\"up\")\
-    elseif a == keys.delete then run(dir == TRASH and \"purge\" or \"delete\") end\
+    elseif a == keys.delete then run(dir == TRASH and \"purge\" or \"delete\")\
+    elseif a == keys.f2 and dir ~= TRASH then run(\"rename\")\
+    elseif ctrl and a == keys.c and dir ~= TRASH then run(\"copy\")\
+    elseif ctrl and a == keys.v and dir ~= TRASH then run(\"paste\") end\
     if sel then scroll = math.max(sel - (h - 3), math.min(scroll, sel - 1)) end\
   end\
 end\
@@ -4163,6 +4233,20 @@ end\
 \
 function ui.hit(r, x, y) return r ~= nil and x >= r.x and x < r.x + r.w and y >= r.y and y < r.y + (r.h or 1) end\
 \
+-- A right-click menu of labels at (x, y), moved to stay on screen. Returns one rect per label, in order.\
+function ui.menu(t, x, y, labels)\
+  local tw, th = t.getSize()\
+  local w = 0\
+  for _, s in ipairs(labels) do w = math.max(w, #s + 2) end\
+  x, y = math.max(1, math.min(x, tw - w + 1)), math.max(1, math.min(y, th - #labels + 1))\
+  local rects = {}\
+  for i, s in ipairs(labels) do\
+    ui.text(t, x, y + i - 1, \" \" .. s .. (\" \"):rep(w - #s - 1), colors.black, colors.lightGray)\
+    rects[i] = { x = x, y = y + i - 1, w = w, h = 1 }\
+  end\
+  return rects\
+end\
+\
 -- One-line text box at (x, y), w wide, using CraftOS read(). Returns the text (nil if terminated).\
 -- o: default, mask (\"*\" for passwords), fg, bg. While reading, o.box is the box (o.box.restoreCursor()\
 -- puts the cursor back after drawing elsewhere).\
@@ -4850,28 +4934,47 @@ local function run(o)\
 \
   ---------------------------------------------------------------- drawing\
   local desk\
-  local DESK = {\
-    { app = \"files\", label = \"My Computer\", icon = \"computer\" },\
-    { app = \"documents\", label = \"My Documents\", icon = \"documents\" },\
-    { app = \"network\", label = \"Network\", icon = \"network\" },\
-    { app = \"explorer\", label = \"PogNet\", icon = \"explorer\" },\
-  }\
-  if edition == \"server\" then DESK[4] = { app = \"server\", label = \"Server Mgr\", icon = \"server\" } end\
-  for i, d in ipairs(DESK) do d.x, d.y, d.lw = 5, 1 + (i - 1) * 4, 12 end\
-  for i, d in ipairs({ { app = \"mail\", label = \"Pog Mail\", icon = \"mail\" }, { app = \"messenger\", label = \"Messenger\", icon = \"messenger\" },\
-    { app = \"bank\", label = \"Pog Wallet\", icon = \"bank\" }, { app = \"notepad\", label = \"Notepad\", icon = \"notepad\" } }) do\
-    d.x, d.y, d.lw = 17, 1 + (i - 1) * 4, 12\
-    DESK[#DESK + 1] = d\
-  end\
-  DESK[#DESK + 1] = { app = \"recycle\", label = \"Recycle Bin\", icon = \"recycle\", x = W - 7, y = H - 5, lw = 12, corner = true }\
-  -- Icons the user dragged keep their place: { [app] = { x, y } } in ~/.desktop\
+  -- ~/.desktop, per user: { [key] = { x, y } for icons dragged somewhere, _hidden = { [key] = true } for removed ones,\
+  -- _added = { { key, app or path } } for shortcuts, _names = { [key] = label } }. key: the app id, or a shortcut's path.\
   local DESKFILE = home .. \"/.desktop\"\
   local moved = require(\"pog.db\").load(DESKFILE)\
-  for _, d in ipairs(DESK) do\
-    local m = moved[d.app]\
-    if type(m) == \"table\" and tonumber(m[1]) and tonumber(m[2]) then d.x, d.y, d.corner = m[1], m[2], nil end\
+  moved._hidden, moved._added, moved._names = moved._hidden or {}, moved._added or {}, moved._names or {}\
+  local function saveDesk() require(\"pog.db\").save(DESKFILE, moved) end\
+  local function fileIcon(path)\
+    local ext = path:match(\"%.(%w+)$\")\
+    return fs.isDir(path) and \"folder\" or ext == \"lua\" and \"terminal\" or ext == \"nfp\" and \"paint\" or ext == \"dfpwm\" and \"media\" or \"file\"\
   end\
+  local DESK\
+  local function loadDesk()\
+    local std = {\
+      { app = \"files\", label = \"My Computer\", icon = \"computer\" },\
+      { app = \"documents\", label = \"My Documents\", icon = \"documents\" },\
+      { app = \"network\", label = \"Network\", icon = \"network\" },\
+      edition == \"server\" and { app = \"server\", label = \"Server Mgr\", icon = \"server\" } or { app = \"explorer\", label = \"PogNet\", icon = \"explorer\" },\
+      { app = \"mail\", label = \"Pog Mail\", icon = \"mail\" }, { app = \"messenger\", label = \"Messenger\", icon = \"messenger\" },\
+      { app = \"bank\", label = \"Pog Wallet\", icon = \"bank\" }, { app = \"notepad\", label = \"Notepad\", icon = \"notepad\" },\
+    }\
+    DESK = {}\
+    for i, d in ipairs(std) do\
+      d.key, d.x, d.y = d.app, i <= 4 and 5 or 17, 1 + (i - 1) % 4 * 4\
+      if not moved._hidden[d.key] then DESK[#DESK + 1] = d end\
+    end\
+    for _, s in ipairs(moved._added) do\
+      local a = s.app and APP[s.app]\
+      if a or s.path then\
+        DESK[#DESK + 1] = { key = s.key, app = s.app, path = s.path, label = a and a.name or fs.getName(s.path), icon = a and a.icon or fileIcon(s.path), x = 5, y = 1 }\
+      end\
+    end\
+    DESK[#DESK + 1] = { key = \"recycle\", app = \"recycle\", label = \"Recycle Bin\", icon = \"recycle\", x = W - 7, y = H - 5, corner = true }\
+    for _, d in ipairs(DESK) do\
+      local m = moved[d.key]\
+      if type(m) == \"table\" and tonumber(m[1]) and tonumber(m[2]) then d.x, d.y, d.corner = m[1], m[2], nil end\
+      d.lw, d.label = 12, moved._names[d.key] or d.label\
+    end\
+  end\
+  loadDesk()\
   local deskDrag -- { i, ox, oy, mx, my } while an icon is dragged\
+  local ctx -- an open right-click menu: { x, y, items = { { label, fn } }, rects }\
 \
   local function stamp(x, y, s, fg) -- text onto the wallpaper\
     local r = desk[y]\
@@ -5162,6 +5265,11 @@ local function run(o)\
       for _, p in ipairs(procs) do if not p.bg and not p.min then drawFrame(p) end end\
       drawTaskbar()\
       if balloon then drawBalloon() end\
+      if ctx then\
+        local labels = {}\
+        for i, it in ipairs(ctx.items) do labels[i] = it[1] end\
+        ctx.rects = ui.menu(native, ctx.x, ctx.y, labels)\
+      end\
       if dialog then cursor = drawDialog()\
       elseif menu then cursor = drawMenu()\
       else\
@@ -5199,9 +5307,78 @@ local function run(o)\
   local function runLine(line)\
     line = line:match(\"^%s*(.-)%s*$\")\
     if line == \"\" then return end\
+    local ext = line:match(\"%.(%w+)$\")\
     if fs.isDir(line) then launch(\"files\", line)\
     elseif line:find(\"%.pognet\") or line:match(\"^about:\") then launch(\"explorer\", line)\
+    elseif fs.exists(line) and ext ~= \"lua\" then launch(ext == \"nfp\" and \"paint\" or ext == \"dfpwm\" and \"media\" or \"notepad\", line)\
     else runCommand(line) end\
+  end\
+\
+  ---------------------------------------------------------------- desktop icons: add, remove, rename\
+  local function placeIcon(key) -- the first free spot in the icon grid, saved as if dragged there\
+    for x = 5, W - 7, 12 do\
+      for y = 1, H - 5, 4 do\
+        local used\
+        for _, d in ipairs(DESK) do if d.key ~= key and math.abs(d.x - x) < 12 and math.abs(d.y - y) < 4 then used = true end end\
+        if not used then moved[key] = { x, y } return end\
+      end\
+    end\
+  end\
+\
+  -- what: an app id, an app's name, or a file or folder path. Returns true, or nil and why not.\
+  local function addShortcut(what)\
+    what = tostring(what or \"\"):match(\"^%s*(.-)%s*$\")\
+    local app = APP[what] and what\
+    for _, a in ipairs(APPS) do if not app and a.name:lower() == what:lower() then app = a.id end end\
+    local path = not app and fs.exists(what) and \"/\" .. fs.combine(what) or nil\
+    if not app and not path then return nil, \"No program, file or folder called \" .. what end\
+    local key = app or path\
+    for _, d in ipairs(DESK) do if d.key == key then return nil, d.label .. \" is already on the desktop\" end end\
+    local std = moved._hidden[key] -- one of the standard icons: back to its place\
+    if std then moved._hidden[key] = nil else moved._added[#moved._added + 1] = { key = key, app = app, path = path } end\
+    loadDesk()\
+    if not std then placeIcon(key) end\
+    saveDesk() loadDesk() buildDesk()\
+    return true\
+  end\
+\
+  local function removeIcon(d)\
+    local kept = {}\
+    for _, s in ipairs(moved._added) do if s.key ~= d.key then kept[#kept + 1] = s end end\
+    if #kept == #moved._added then moved._hidden[d.key] = true else moved._added, moved[d.key], moved._names[d.key] = kept, nil, nil end\
+    saveDesk() loadDesk() buildDesk()\
+  end\
+\
+  local function openIcon(d) if d.app then launch(d.app) else runLine(d.path) end end\
+\
+  local function iconMenu(d, x, y)\
+    local items = { { \"Open\", function() openIcon(d) end },\
+      { \"Rename\", function()\
+        dialog = { title = \"Rename\", text = \"New name for \" .. d.label .. \":\", input = d.label,\
+          buttons = { { \"OK\", colors.green, nil, function(dd)\
+            moved._names[d.key] = dd.input ~= \"\" and dd.input:sub(1, 24) or nil\
+            saveDesk() loadDesk() buildDesk()\
+          end }, { \"Cancel\", colors.lightGray } } }\
+      end } }\
+    if d.key ~= \"recycle\" then items[3] = { \"Remove from desktop\", function() removeIcon(d) end } end\
+    ctx = { x = x, y = y, items = items }\
+  end\
+\
+  local function deskMenu(x, y)\
+    ctx = { x = x, y = y, items = {\
+      { \"Add shortcut...\", function()\
+        dialog = { title = \"Add shortcut\", text = \"Type a program (Notepad, paint, ...) or a file or folder path.\", input = \"\",\
+          buttons = { { \"OK\", colors.green, nil, function(dd)\
+            local ok, err = addShortcut(dd.input)\
+            if not ok then notify(\"Can't add shortcut\", err, \"files\") end\
+          end }, { \"Cancel\", colors.lightGray } } }\
+      end },\
+      { \"Restore default icons\", function()\
+        moved._hidden, moved._names = {}, {}\
+        saveDesk() loadDesk() buildDesk()\
+      end },\
+      { \"Change wallpaper...\", function() launch(\"control\") end },\
+    } }\
   end\
 \
   local function runBox()\
@@ -5265,10 +5442,25 @@ local function run(o)\
       end\
       return\
     end\
+    if ctx then -- a click anywhere closes the menu; on an item, runs it\
+      local c = ctx\
+      ctx = nil\
+      for i, r in ipairs(c.rects or {}) do if ui.hit(r, x, y) then return c.items[i][2]() end end\
+      return\
+    end\
     if monSide and y == H and (x == W - 8 or x == W - 7) then osk = not osk return end -- Kb works with the menu open\
     if menu then -- drawn over the balloon, so it gets the click first\
       if y == H and x <= 9 then menu = false return end\
-      for _, it in ipairs(smItems) do if ui.hit(it, x, y) then return act(it.action) end end\
+      for _, it in ipairs(smItems) do\
+        if ui.hit(it, x, y) then\
+          if btn == 2 and it.action.app then -- right-click a program: put it on the desktop\
+            menu = false\
+            local ok, err = addShortcut(it.action.app)\
+            return notify(ok and \"Added to the desktop\" or \"Can't add shortcut\", ok and APP[it.action.app].name or err, \"files\")\
+          end\
+          return act(it.action)\
+        end\
+      end\
       if not (x >= SM.x and x < SM.x + SM.w and y >= SM.y and y < SM.y + SM.h) then menu = false end\
       return\
     end\
@@ -5309,9 +5501,11 @@ local function run(o)\
     for i, d in ipairs(DESK) do\
       if (x >= d.x and x < d.x + 4 and y >= d.y and y <= d.y + 1) or (y == d.y + 2 and x >= d.lx and x < d.lx + d.lw) then\
         deskSel = i\
-        if dbl then launch(d.app) else deskDrag = { i = i, ox = x - d.x, oy = y - d.y } end\
+        if btn == 2 then return iconMenu(d, x, y) end\
+        if dbl then openIcon(d) else deskDrag = { i = i, ox = x - d.x, oy = y - d.y } end\
       end\
     end\
+    if btn == 2 and not deskSel then deskMenu(x, y) end\
   end\
 \
   local function key(k)\
@@ -5422,8 +5616,8 @@ local function run(o)\
         local d = DESK[deskDrag.i]\
         d.x, d.y, d.corner = deskDrag.mx - deskDrag.ox, deskDrag.my - deskDrag.oy, nil\
         buildDesk()\
-        moved[d.app] = { d.x, d.y }\
-        require(\"pog.db\").save(DESKFILE, moved)\
+        moved[d.key] = { d.x, d.y }\
+        saveDesk()\
       end\
       deskDrag = nil\
       if capture then forward(capture, \"mouse_up\", ev[2], ev[3], ev[4]) capture = nil end\
@@ -5496,6 +5690,7 @@ local function run(o)\
       table.sort(out, function(a, b) return a.id < b.id end)\
       return out\
     end,\
+    addShortcut = addShortcut, -- (app id, name or path): true, or nil and why not\
     endTask = function(id) local p = byId(id) if p and not p.bg then remove(p) return true end return false end,\
     switchTo = function(id) local p = byId(id) if p and not p.bg then setFocus(p) dirty = true return true end return false end,\
     safe = o.safe,\
@@ -6651,7 +6846,7 @@ term.setBackgroundColour(colours.black)\
 term.clear()\
 term.setCursorPos(1, 1)\
 ",
-["pogos/files.txt"] = "build 2026-12-21 19:12\
+["pogos/files.txt"] = "build 2026-12-22 00:09\
 pog/box.lua f6b24f55cbd42722c34e41a6b0f20004d14b9efadca3589fed5a68e7a183b22a\
 pog/chacha20.lua a334b89415809e80d4bf56589c07dbb7804662516400a8f80c5b493d4a2e0ebd\
 pog/client.lua e94c416e98f82d3c2e65f79ab030bc106cd4f502593aa9a230c0910a8ecdf670\
@@ -6663,7 +6858,7 @@ pogos/apps/bank.lua b9174102b29e4f297e623b7a72a02d123f627adc6f702d344fefcab80b7d
 pogos/apps/cloud.lua 74bfdfd569f938a1a5aea4d06277374c36cc26bf24610dabbb7d8a37b6564da4\
 pogos/apps/control.lua 2a327410a67606e3394a314ec76ed18fbbbe65cdf916a43028105424c7d5e3e1\
 pogos/apps/explorer.lua 396bdb94592b5842774c0ce7197f4bfc72cf777e078c140fcad017d896b3d1a3\
-pogos/apps/files.lua b15533493dacab913e23354d44bf2c6cb343fa60b8cb444d334fc86577a9e836\
+pogos/apps/files.lua 0275364b520500d48ec5add7deea4716f570c9ba7f6be6fe7877360b38f7ff6e\
 pogos/apps/mail.lua 7c2c2cab3ec60dbeebcfa4a519e471acd271946520a82a248aa04e136607cb65\
 pogos/apps/media.lua 74c3757fba81bc51781d3818bfb511d87375981ab4b3fd7394b1a5ff1b3c380f\
 pogos/apps/messenger.lua 214828bdbfd76a1189630499438bed12f2317612c44d7dd3e71147173db63d20\
@@ -6678,9 +6873,9 @@ pogos/boot.lua c672cb9e0913a6e745f5d2740732a9399eff7516127ee76566594a7ff84a2382\
 pogos/netd.lua 7914a66a48bc6cdf64d7a99b6cceef1d11514cc802c8e903fec626f04be080cc\
 pogos/phone.lua 0bdd6d8ae84d19531245428f7e8887eb9475d5d22bc28925b0ce43329afaebd7\
 pogos/setup.lua 2714470fa464cff094f3119b22f13e099b37087d4e446a1b522dfbac804aba1c\
-pogos/ui.lua c1e68c1095950e940a98458f9b64f67269f0a95bcfeff496b269a5174dc7ea93\
+pogos/ui.lua f534ea06c0cd84f50a26c059542301f758497faf0d4c8212d0f9cbb132550671\
 pogos/update.lua 98eafd5f519e3ef4bde90e73afa8c475be334ad15fc58be4cc12eb8b15cd91fd\
-pogos/wm.lua e6c3e89fec57236ed3486f0880b9323b657d0e44077d0433c782f68188091fe7\
+pogos/wm.lua 6a4975b8f34b970af665d249a2ab7718a3ad01260c558bdbb0aa178099d1b18c\
 pog/page.lua 3aa172afb895617d0c0fa71de6a88e14c0191bbe1805e0b79474301afc364f4b\
 pog/rpc.lua fc1cb7352a5cb02b02c4a9b66cee86c209b8b0a2545c2aea73c7c268e501633c\
 pog/sha256.lua 03e71702708462e97eca3d2b529d980b8773fd37d1c3644a7604a7ceea844f9f\
@@ -6697,268 +6892,6 @@ pogos/bin/pogsetup.lua 7923ecd0d8db0cab64577a0d1beeb3ec7f40395bc5969595da0d341c5
 pogos/bin/pogshop.lua 7921a4ab9bc4819e4aad249f081870436c14b7e1f581abfface1259444b194d8\
 pogos/bin/pogsite.lua 3cde40f230101bdb128345b63f10dac568fe9a5878a1ad44d20f706069ba12fb\
 pogos/bin/pogweb.lua 155d1d4730499cbed49a2c2383043219cc97fc450c293d6fce65a2401f8d3971\
-",
-["pogos/files.sig"] = "leaf 0\
-7614882cadd8d103b646790e23a5efc13de5bf7ce6ec7e3bcc44d9bef9a39a1b e1b21570aea5e6bc8389cb5794f6e08b989c1ddd1d4935138aa4e9355a2262f7\
-d78393947a84719e6c0552f656e1f83efec32d0df9f963fc84774ae14a7128d4 a61666e4442c28d715854c73af42e36ed384b53dc152fa78706a6ae043b20ef7\
-7b932c132a11e2a8c054b3056c8ee0991a35c37f0365adc6ce41035c20510d8c 7344c2f2981d57ec9169e71b3ffe793cb752c4991bec0ae9c611726e40bb217e\
-27a2a67b715d4b365d7976907f09619b8cc9bb1f5836cd9affc830fd8fad29c5 6b6cdd6e8af632f6d68b63b687fb79930a2bdb7edf2021ea1ac024cb8dbde497\
-92aede06cf4cd174e639b0c7ffc7e53b826a87e47330fbb90e0f9785c663dae5 efaa4ed6bf31c963947f7ecc7139180d8e07bc9e3540a23f5a73f40ced310d94\
-5e40660844723bf1c818758a24e1a90b494faa1a078e334adf8810054635c951 236eeebb4ccd4647f77f753409c8c191d5e6d829dcaee52621e69ab1a78830f2\
-f71e6f5945f2731f520988558d7a4a076165049c34eb2e27a96b815de65f63a6 99fd7390954d9b65e429951eec03bc6509bcfa5e2456ab55e09b147900686c28\
-02ced90869ebe7c8933b750e90319ab2d047b9375c14b1bb5257fe821633d9e7 222731b1a781e1e24a761abca2a4b73265d6e1ddb7e918641ac6e9538e174809\
-584ded38476f01e1cd29709021a8714e1a7e3f578ea8195ea980798ee2538b81 4916a7522356f690a9e10efe68f2f98e65ea98ba99f6dd62e0e399f06a83fcd4\
-752f1f58a0714a22358bfffce402d27dee4c3b0faa6a54e0efa3fc1cc4269d6c 86b4da44a1d0f0892312bcc2ef8827fbeb83eb88ee95487ba5116533f87f13fc\
-a3a7701bfddb44f75805edb2c4a25f886d655e5d0b4d834b37348b97afa7c1da 7c36ca89cbbbdcd98975267a7af20f66695957e02dbc9c510637a2b058cda825\
-dc774e1bfccaf295bb0aac1d18d4582c58b0ff819be5196da70cf69869c8175f 267e2c1bb8f5bf069a5d26dafe8b3ad4999c51e1be900465b2f0ac7395e06d93\
-82da0782bfa3b7ef7f9157ee4382078d61e36da0a94cdf12cd90521e823c0262 75506b3a209adff67e907f64eb015e4123af190380f3b547a1687595117c716c\
-f3d137b7290a0bb3cb0b82e43d11d78ab309c0c165a60e7713c390a18fa8fdee 6076912791b53156b5f4390dbc665cbb8937d1a65e815f0094576926f3f66bf9\
-2d4e085df249108630bf1bc59e8bc90ee25b09f2bfaf188752eaae9a32206ef3 73f59619f7ce7bf6c49e07ed3eb2b9bb8cddd07a6e3ab647afab2caa61bebb79\
-74ebad632879037b9181eab112f0c88ca4c8dfb0c60689c09615f856cf9a2a8e dbf69208616a2d47cd21e92990077be2bb5d91f6ef09ad52ffdeb082a11c20c9\
-2b9cbecbfc427c691926951c45729b16d161255451c89874f6afdc6765246efd b6834de724ac0d30f9fe4ac2c5258f2472a032e38786438ccc2b2567aeff0cf8\
-55801fb81510cb568bb1fe71da25599155e9c3fb7fc558a1e13d9702b8c8124c ae95e01c03845ee8705277edf4916bb351037b6a270d4801ae5f061cd099b4e5\
-7885ae06fd68a6d9733fcef4dcca40dcec7c8da293503c74a89e206b6fbfc32b 4cd0af4ac5fd1ad1eaa713a2a3eef2373742e9502e527b8ea9a796882b5f0f43\
-e2e59d2e5f7e093b6a951e48e453ecbf0effbfd53aa32ae87fad5d1b07c458e1 fa26a1bd618edee4b5a25f7e67562e4832da002c686ce0a2cb0b673d7550f51a\
-b938bb48bb8fcad16a5e40ea5e9f6c31171c5e73c3af1d12563edd600c492b11 04a8ecef1bc53343c725e4e59ec01dac04d27e7e65b6eab426e9f20c3001d2b0\
-fa405a7d580cd169d2444790a648087f917420537389c806a149212f57c5b001 5d57a1cf4edaa63ef5160da165232bbda62f2b64aef2b25e756db9450d1e9b37\
-dcf4f2f0cdd7a39f912bbcd044f1213384fad07478f5cd3ed5d1d20e98962330 63facd0129e5cdca9e6c62f0c36465421179848b8b5c65f799882175772eca6f\
-9e8061e5686d0ccfff40d4ebcb43a4413535d2fec67a0de7481f6e9f86ba9880 0fe022393f5900f343762f2a9d11d183960898b4b495aec893fa0cf13baca1a6\
-1f9b6682abe9adf34e5c47f69c91c25816734cacb2205da98eb4e51ee8ef10a8 b6c64e0a2cdca8d010630435bc67047b875b86b7ddc312d9982c1bd3e572e43e\
-eb028ed345baad15d564e72f2a1039b8bbf531c8f681bfc4e90d1b93c144fb5a 9e63d639315dd1baac881a1559f253e5aec264c6a2b915757a9a37fec75afd15\
-cb66b6b965ab811238479f47099e11c646418a7389a48b1e91344f958cfe452d 93a2804ca83a3f7cb5f1ab5303bb9dc5c26772494cb88284b99c4d63a4de3066\
-7d61777d63c5728fc5820c57eb41a0599cf4c46df6501f6eac48ef6e3055d3e2 3b0bb99e9bc44982f5c6379d6052ed70b54acae9d23d88139daa1e68a946daaf\
-ecac4a0a35dcd39fb0bef66683efa29fa614cb2941dd9e631a251e5dc15c9c38 384efac003b9e48612a15a57ab1548ae9a3c01112c95406e32cfe228de81012e\
-fe5f27fc457c6752833f4690b3fe7eeb5813d1f1e2d9a320cec0f327a8f44dbe 266529a0376e83c01229dc8e48e7348f201db32936f5c5923c7f5458a378a86d\
-6888d32e6d10f6d9a0deb501d8bfbca182f3918b00f502d78e667bafda15e38b 56624ba7285d62cbfed9594f69111995301dad4cde86ddca3de70cdfffbaee1b\
-a3928c9c5df87332bc283b23016e4772171bcc9ca5785f3861b8483c3d16a090 3dead0b4b66c8f8dae59336e80e304c2ef4bdb7487e16fa00b077f418af774c8\
-4f46ffa3da74d7834a9de49b4ae235cde9282a3fb817380207cea21644318151 c811b0fc0b567c403d27f17b8b01a23c2bdd43a63832385a7a8f803e9d270bd5\
-a20b363c718bdbcb4c78e22a8da36add6c342e6fec2e71906c02e457d058fe31 e73849c2a675a299667e6e0877eb6e3254359513ec73aa4f7792aa7e9259bff9\
-185685371d07d8aefc11571e76d0af722cba515e3152cc1b8d255f17bae50a39 b37779cb710815776e1c60ea3a0faa5598778cbcbe5571c5f5048b3ecdd700fb\
-58aaab4da1a2af739c6dcc174a35067098dbf3c4c70800932bdd78b5d60bebd4 c880a271a54f8d840a101bba4272fe00f83322f0da91af68e813f56b96ec6610\
-d56aa0c5ae42eec77f1e0af3ea98ec5c8bae0c39183d36f0254a4cee9ce15507 6ace497e6b68f929b1b5c0b1ad5f79f664e1f08dab3e8218debd747a180c08d1\
-616e6ff0bfb23e9de96f8fa187a9dbf67a90d3842cf44ec44f478699eb8d4731 9cdc6a1544db7a9d38123a0d5d40d11c82ab98ba004672d6f9b2c566f99e2e12\
-3f28c7365b8d257deb09b3c793436a416bede5c773e074628059bd21ebcbe5f1 2b9591cf4eac81ca4ce0258d9b93f333955a21a67d0750687edad21ecabdde89\
-faddbc4367fc11ba2dc6c7cab9dea7a8ca1f98c237da8bdfc9b3b4f0a89cf501 85c53d2e26c8f1bd1214215e4b62d048738abe5028e1e7268897e565d49b604e\
-0fcfcdf4b72939c52726ececceca5f50005b8e8fb7bd766eba0d5a8df0ffb123 7938ca13896c481af29a92de2738fad46a9fd048e4e627e2df30185d9809ea73\
-ddbb4d59c8fad9de6fa5d088781625baf683aaee7dca8ab1cf8a8ff35afebe9a 52e65940e2df5100e08029f0bce5058eba526bf7860b5916af1446958adb41d7\
-8c97d70cbb4b7541e380cf517b4f682f50cf22025b7a72298e15a825f28851fa 22a58d5cd2c8c80c9b83d0c55478c96e13217d4c9cca5007389d46d61522393d\
-0173a9ed8ce749a1975c060776e38d9b8401fa4b98f971ded5988709f2c55efa c7dee1bb03f824c86eda97c61442c2368b61a38b808318ae12c0deb4084f1743\
-67cd5bb99d8139a98c1bc2de3cb261eef6a8e5046e7355ac922ab0c2b5da634a 95117be78388e210ccc6ea88912fe189eb5e75cc53dd988be834db0f8228d12f\
-40db8d7cb00c172bc214a405121e069a34638ed365e82677829445bea52f7647 b51895717508eb4c3fe7324c6f25faf8850d32448ccf971a154f552ae525e0e8\
-b29fb81d265e4386f897ed8d3620f946c21b4ad5a0675035960a48b78af3d2a1 4f6bc0dc128c1de257aea79c48bf3ce9456cccd65c4c0ba59b66154dec3963b2\
-e327efa9b982e743ba1ebfb53f627f03ebbf284437a4f1bcfadc181d2d92d656 64bac6e46d04274d610794a07850117f1dd3681e7456bf4abc6e2e23271466d2\
-5c858cf01b54aecef9d303ef1500649aff67910e9db5f8b02434252e2596dc65 957ad80d65cc43d28ab53f93b3ce8ca284f7df750b3fcdd5f608f4cd823bb5af\
-1793f9a9385a68a82ce3a08082ff375d1925e806969c704462d1d7e81937015f 75250b737ae601c026f99691dd145359bb0a2ff7a10767496f14c831c2e67f55\
-fa9cf1d30bacfb9690da0171f71f224368211d85309e67bcb4619b6efe5ba5b4 ead210408b8c2754aeb9fa6bc49dd13c4b938ece2e89c4759226a63d63167b8e\
-0173f04ed78707257952e17248f115c1818a2d4a6e1edff9e63947771c30996d 1c67ac3c0c211bbb42f4c51dc45596ac78d8eff6072d14bedc972b970e8fe310\
-47dcac0829ac9af51ed213482d3cc013e66ebf4f268402a5d943184f0dc62970 fb4026f8e5677ec0efbb484d83bad1857c3a8cef39a2fed9f9194a7b065d6a64\
-5a4c96e0c96a034da55c3cb4b4883f1ea5aa181df8a9cbbf3e4dc53f228ad66e eb42e06e5df70cf1a612fc2c156dcc13aec50d90c65b8d9c546665da9487969d\
-7601147c6aa709264ed4457be40e68c5a869dca3a31946bfe0420812b1793616 864ef0e5b41f4e935ff3d5b568bc7370277cdebc334c9d8d2096d07cb3d362ec\
-5251afa39d2a4063941de4a1594c958843e8b2a1e483646718f0dcad8b867f92 6c9991cd333d18c701bf37e0d8d44b98203610af284512b3b9950c13cdecefb3\
-d8490434a11b49d391b50762f6a90cadc4a26eba658396aa225b602e5047f13f eee4364f58896184bc2420a3b555ee3692428c3ce062a90b78822dda177885ca\
-91cf417925a591f1ec8c8485ead6733702212d716b581c76f96eb8ab4ad6231c bab329a66584dae5165a30e1543d90d7a3a40e1f9182e500f08f0e22f763c091\
-464932aebd919c7d853546d2257f458887f01a435053a89b29d56c5bdfd7c020 e737b7b054dca07d7a054c049c809acb4cef1dba7f5c8e94236a3d07b7dd54f5\
-e0228a6aaf3dd5b310fd1c9c0110c418d8a423d1d5548e79d21d49f24dbe389a 48cbea8c7fda696a9e15207b456b285a4b00ae2bb64b1cc82163097f97d72c75\
-9d0b41d573007e1603bbea0a229619a1bb0c8bc056a85bda1399251cc6222b93 2b2acdeeb4bb373b617df2a9ef0a64eb4b1e7ed76e100e15e14553d443b48b01\
-91bf17fcaba93c57b1ee8a2eb5a22e1019b31225168e962d020e028ac29fa720 51a0f320a5d869281a2917dbeee7353304bef9938f89ceed55271bc60c7a916f\
-4b804693a6940e347d8b21fc5a3e9171697f9f20299ded90dd3ee79b436767fe be080eb1372beb7f355b713d9884c08cde69d0194ab408bd63c2e8d7e071fa71\
-a7045d8b0974023f8a9a1ee481876f7612d229bc9ce4cdbc7d2674b3d46491bc 7af5e42f1d87e20ef12c28661b8f6e4a0d9502ad690eaad73a21140025affc2c\
-decd5e43b35f511450b488a5ccaf4e6cae9f248b67315a11dd952d5023bdbded 5d8ae8797ff2757b942da75da2b77836ca70b192e741f297aa9b01f5815f589c\
-d6f2354d6ff361c49a765d8bb8a7cfd7ce11a42185ebf0d6fd833e0a8db6f83a 5fcb86433915cd0674d2bca04d8925895d7a352e9eccf747bd676d8d68a9d896\
-16c9006552a7518411221545b61a4269896e9f36a4c95f99370c0c3d8d51cd03 8f899e555c90b266a4c628ed4ea80e4c71a713a042bfa626e54f368d161919ab\
-ab23d1937ab2bdabcf59a1264c6ff01e933890a393d8ed20f671944bfca3590e edf7819c4c6f604018460ee59e7d3a980873ada3c555af867b5f8eb5fecbb67f\
-d3d4545eb83d3683a0a37159f143852ee81d32b5a3f820fe91a210f605018ad2 738bfd8fef4bcf906b05a6ef11ac0790fd4ab883407d949210753bbbd38fa1a4\
-12e9e31fb84f6b15ed0786d19de52f8d1748ab618a6b031486dc076fd2ea47af dadd6a223b0a982636fecfdd091c8eb38773318a378b302bcf5a6753082970fc\
-b840eaa192c347d02b49bb980fd2657df2ee71b5ac2ca6757de1fed04959e38d cb3f209638a33721db4e6a9b419387d5d41966398361faf33b4f471f5c54a55a\
-dd1b02459c583de8b6f7f62bc4f33268538640c53a135f9025faa0b505c675e5 4ed0269e2e12f4be080ed66eced0f3315d71ecffd16c7f6c83f719e2173af114\
-75e4bd11e4f37ab02a03930c8fc5db15c664337eaca198c840959fd3c04aef62 cfe00a7ac54891af5d48f7f049b4daa47a6121d2c7d66b02c8b65e49b4716fca\
-ae09c9535750f7191dab8b40c0e19d9f98ae0b3f6eb98dcf49d19d6309ddbde3 390a84ae22b4dd0935ca0da7907e7dc1b3613ba76f2e868fa7456ad3aa81af3b\
-809fabf9a534f40204935e04623aa781ad3f8cfefbf2785b50ecaef0d33f2ce4 71a0ae1b8a2cec8ebec0b268575ec4a3e8e10f927eb79466f1aef42e1c628736\
-206dd7745b6cc91d7a9cf38f75aa32c1fa165b7cc69a6379acdeb180df9d1fe9 c0f61d9716e132c0bf34e337b1ae077a6c865ba8cc922a8af651c8425205a679\
-acb59167febc4361079ec053ad50c00bd0089fc500b888b2d08eb54ae595c6b7 10e563889e9f223083a2356f6e72e3424e3412e7502a849d532ad3b19d5d4ecc\
-277735a982fe700225b6e3bf10b5a72bcfe2665d57c493c245982736ae33f198 79259c2e45fd755a603059bb40fb4b67ffc73b195dee473757a0287fb8a1e042\
-c08f382f3a4745444f7169acefae2a2f06697f7600e0fde3c5693e0d24425d3b 8e15e51db99a7b80beeaae748553e23f7ab05d580512c3ce8d727a1e965f4ff2\
-941add9c7eea3f1b40df052573a56bb82163b61a1543727ca6cd0e32ab8c2252 acde3ea0de4b0c24d8e0335e5e343ffdb75d9cdc5391c37fc31bf4c2c2e630e1\
-d095726b1bfffd7948141f961abeb7a94205ee4ac121a0ef1f95afda7aa547b7 7092fa13e4830febf75ff319b32b62c6659dc45a1a99e7256d80b7d6dc892851\
-f578c6f96b34efdff525a19fbf2f7e6341449a134b882410e5cc3cc4aab52a1a d7a7dabe42a88577c98abebe3b0af739a3f0f2dc4cb4e65cae1292b4736e9d89\
-67124ded8bd77858f205e9b70c8f125e0ff541da939d002c470ebfb69bbd59c0 8d1e604eb1c625b26ef11beafdb8beae0dcaf5409507fa4ac3438e4764ab5095\
-6f1d301f851c616f0e62a8f3628da7d8cf6d78c7e0c8b9f9c3dbbb483fc49a76 8a44775dabe46b8df14b00a856e169a29e75db5bdc13740fea8c167b93cd3d1d\
-54c854d3ecb0a80eb629c04f01f92f8cd469905d86d9a92f22efd88bf192709c 722fc54eb4a6d6ac6e2fc6c6456e68c5c7dcd340f600d9269fdc836917cd7296\
-e6a48cc8217562c7dec7ca29786a26809f4af16c948d21557d6e2cb7ead421c8 353a8fbe33601e46ef5b2f24ea490e41aa7012c882c08c86a8b5f1f1221738a3\
-a333c9e46cfcb021c76c353a09c692eabdb660e2e947294413b99364b1db4cec 358254ba00fb793b6ce438090770e90b9a3891c13fe0fd6b568b41d30b21d815\
-e0ce2a116aaf3524bdc042aa30b97d0c57a57c643b39f56f89ed3d30366f6a6f 4dfebeb655efc2cc44c8e19d0ca9f280d637aca8d0e7cc583c067b22bab98575\
-0f86f53602a3c06529965e85e8645072776e25713f674c832491f1460dd18c73 fde5d79d26809e4de7f66c15498621a28024b378ca57946f0e3f171d65d52473\
-416d30b752a88c0845823cfd8dfed56c661d136accd5f8c52ad6cc2299ad1ef6 b8065e3bb7822a9ca3946997fc939e98641ee2b8fe24f2e69db6af3fd051bb9e\
-c0a12525ff04db9a9f7661c10318838fa2f5482ad148f93862c72e8bcc14aa4d 8291cfcf85839c4fd4e3b44c90f355b448ccdb8348c0e50931848fae4ab1c786\
-c2a08dea81515cfa102624da4bb5cbe4a7881c7ec8e7785f4397c7235a16dd35 43bea1d2fa9e104d3a7e1c7cac4ff57c93296904d57995b9f9c7ef18b0c0731f\
-e33fb61026c4a45dba26f5055c84ddf458efc1c72d113c0838217fe82dbac6b7 c6c1175d1a7314d86ee6000ac96aa8cf074af2932825c80bd94d310c02247a6b\
-0d161a00e57762d413ea6fba1f445283615f165c4676c181d41d07f139cf1090 3ea528c3c8accb65cb106557eeaa41b9372c6fb9affaf230960743107d618799\
-902544d7843f6a99d954d8ad8b3d0b9f97a31a748d36502509353289cbd206a0 227151453091014e0d6d8d12790c8850418083b231970b802d5a5e39a86dad93\
-373ebec2777a50405e4dce91a7063c8f26274caf63e6b74003f94410e7026c36 63f76615d327889061e43bf1c504638533d495e781d4aedc791dd64012ec83fc\
-e7816f6656645d00285320faf4bfd03bca60a8a20201ecabd7bbeedcb787ec61 7627c48be1008c40051de6c4cd4edb8e19985a5e3e121c70f6d841ec3fb752f8\
-676aad263b42bac1ce2a2cb68d3006eee43eab7ef10c1d5cf7abf13f142a1b29 ca278dc172f9534351cbe44d06adb6083935d7b325308e792c9ba885a7f091e5\
-16d0f8dffffb9517ec3cd1eb76da54872a4631dc3b79e78186a9a07fa4f2b438 8752393c3ad0080519ee308e56731ecef06427407059c2a0178c0a33b8fbf338\
-9a1f11073bbf728af2071f76cad2cba3530085efb7aa64362a5441bfd901d89b 42e038219ee8050df6f4e8b7534b5fdb6bc945a414501fe2f768a0a17e6dea6a\
-61e5afd363256bf7cb16d527a15b7ee9d0fec63113e2c37cef7244acbfd973cc 6b97bcb1a0c1430ffe253ae909a3993ba560211656d1badfae511bc8c1accf66\
-67c6a8f15aa41f6a3306e897dbbb037b5468d28ef19ee3641662ec9a006de58f 5f136b9cc8e597ccabf859e4a1a47f5e215ca4153ef0429ca2ce8abe6c4da73b\
-0636e51ae847f20607a84d63f7a5607304afee56a27f8e3ae30f3791272f42ea 715fb238c0e332e0056883dad07a7e5785c2f84a5d7d074dc6faed1d0bfe51a4\
-19176edd220be6b0d12a7d5ee99ec28dab70fe9789aa1b4ac82808b5969a14fa eb70a8048bd9aa16c9122b3c1e1d329e97b5fc05d531dedc990ad82ccc797b36\
-a814669b926f5dcad46cf9f1038db198e78f7dc888d850e5e8769c2ac11e83c4 26bb029482261dff621c76e2ef9fedc2fd5ee37e0645a14089dad99b05553aee\
-074bbe70b96feb7578dee0ce67a4d4966bf591b0727c0829a8a6ca0bfc04032e 47359c029e18e7bf551456dfcfdf75402bb91c8c243c38d2ef10232f40b5c15e\
-320d9b69c85663a823572b4d2fa9f69877bcecc95f81f67b1828b590109d4f7b ee509dc86da51c7622dbcef063d7a714920d97db332f2ca7ac68ad6e4d32e545\
-c9f146570dedc1a8cd76879a2f532a3299be2bbef7caa5a1b7ea9c30bfa8db46 366da6d17c799d7b2bd9ff6815b0f094ac95bf68edbbc704146c31ceeb1d24de\
-15a25d761741978adbe45ac70b62f19cb09c6572003727934948c706d1acfdb6 02a9f0dab9b00470438f7870078ebea030a9e8ea13c3429867154fb175c6c6b5\
-d1496190a098ef24903720561fcd6738a037ecda1feee45299af711c6ef50e92 4ea1b181b1aedb1834049fd4f21dd535774f07173b1600c8c0d128e311821df2\
-5bd5fd7ab40cce053ede4182088f36b013b8f76a82417a84ad2bca9ff7fb2dbc eb739b1003542798ec182ddf56392e72a3692501873946e10b01605e5304069e\
-bfa3b757906240ce4a142655b61c2b287c4d81c006f6ff101c211d02dcf7e810 a2f445abef7154b1e2c6b7d5f5a6aafce820ee5d49e0711030b8328bd14eaa3d\
-7a63da59a4762c4a8e8de53fa195bb3d4a0fbfea0d1ba8ecea41ff40058ce456 552dd0687beabd825b95afba86236e96c996d0b7ec9bca0d3fce4bf43759fd0a\
-a9fd5808854de077d1cfcf337951066b9f7d2c3062c883f27f1ddd95560cb02f a9e95efef27140680b55dfbc598b2d5a1ea63705077c80cad4055ca71173fda3\
-94007d21a7a5f11cb2fd7aa1c632c6a4f2fecad5399a672503159e1ce5194fdf d8c1fba0854e341b75e0d0aa999e3afbbd25f82233f4e24de14c42ebfb165a28\
-1092c5d0092768e886c954794ad56011aab60d704351a3df7fa2f2706b68c9fb 3059d6bb1333cf36aa33ff09e28285c9fbdd0bb9912e3177675cd474aba187b8\
-df880b27f042d5dc183bfb243a4b6ed0729af6623f0af9e75b857bab04bbb81d ad7e5d13670dcec34d8040f59472a0d523c983d5ed4aa369d31f0752308c9aa2\
-e5ab02a08042bfd9e5a8406962e56a2019ef9fa67ad55b566ba9cfc64af45bc9 f410b18039cb9789478bea272a49c87ef20bd3c6671c6ad8e71851c01a3ba811\
-576b09a394842069b42b904acc0e3fc1686e429fbf9a66e877479e997dfe3bf8 64da2d16ce949b6238be0197d972569756630f2ddf00e01b36d590f81d4587c4\
-586709ff1a87c4a5f1c5a8d18bc946d5a46724fe448a252e93d177e1a27792a3 7e5a4a376237f06eda1da74581ebc0b6748f19f3b2e3b79ca54d7278e423bc4d\
-8402f01fe10028903a00382aca08b94b3720c73d56c609377ac095564deb925b 858fe1983190df0f1896a5fa23a7b500360adce0d1e05cddd803be8717cc4ac3\
-14ade15bd37297c15a9f967f52b753b63bfb71e7f9a8b74fe5a434111e8167f0 b686e5bb6e0ac33fbb0597cc76e56427f3cdeba3626d14fc3f2ac5a1ba7a8bbe\
-9c7c05c9fba8ec89d7299ec1555ce5dd68ac22478c386cbed9bdf97037523e76 05f18c725a4327fcd41b79d06865ff70407ea29692ca02dc8c2c9f4422269809\
-5c9a22bfffd31e61b396bbcbc80cab61c5da5228682922e83cf75818f2217729 b59cced9c783794cee2abdeb44b7b5a86981d0ef4f11ebc71326348b3d24185f\
-455902a877bba3b0b5446f8b60120ae827ce324bcd779d6536cb62b7a769de46 9cb25083acf20f7dc852c5a2e3389c91c648d4f87f3bdb495532934474719737\
-5daa0d3395f45562b2ce40cbef6775980af6ebbafdfd180a9a435490adcdbad0 358a90a2f957be505390af49353a5b22f1eee7197f826a64324a440bb5ccc4c6\
-3177d6242b5db70c1a108d8e40a6cbcfbb6c40f03ab1a5acdd73cb6ef554828f 966c2de741465d54c36f8f3789ec805b256003ea34f9ca3611c7067b7357af57\
-aa230afc0e62f0cc2f7cdb7efc3fc4ecf7b199c366b1c43f464d25b0e5f25abb 64bffb6b99aca7d3a9c2c843a5d41f587d12fb19eaafcba786e51e256ccaeab8\
-5b3f1f08ba1b016639e718b1bf61575deba0548585b88d3e1d4f9682f10bbfa3 eefe762db47c265d0e303ec108475b9d97c35d2fbdafba8375dd103a6c49bbcc\
-4225eb5685e6e54c017b05fdc7c3614544d30c799efa04d69ce742d9584c408f 596556bb76e7b6b1f180b0b506728446721569bda28912e0a09a6c8282e393ac\
-c7ead57dcf9ffe73154dda2bbcf6aa1c56e868410266441f77babbf51ea0546f 3c3e38f2d12bc3dd94239ad6a6065e4d14909a268f8a694db2b451d5a4ca3249\
-edb093538b361fdcdff91c96a5c57732617fdd01931c7a5fdcfba5a8f0092c16 68e91bee47c1d630502e203a83258a82f218e31263cc905ab398a98ff0f2ac78\
-cd939757f98d00da18053a792b7c585ebca7c0aa973c0fefd088d145de93aa2e 678ae54731480c00140b8b7a295008522b3e0b09fb57471f66c1e21e760bae10\
-28d4a50a68ee1a0bf03bdd8cc180feee3c3d257bf7d8e85ea63ece9651180a18 f6bcbf3ccd5140b262e797618c7b7500eb7005183c062bc3a1db1b23d6602a01\
-e58cc8a945b8d5440b3e66e2d7443f2d842aa490cb835fa993b92963f0fdb455 e812b7955594d8aa755c45c4516ab0452da5b93e1aa291184f0ac0e18b4edda7\
-c586d9ab5f3587104baad5a70df4c733f410a529414ca742dc6572243f41a168 9099973d8433b7893a384dfb624f5763f39183c2a80cb2d5c63a6684e18cba94\
-b21db7913efd5e15906e6251c1d9bf576388edb4a1a6f89fe3cff2317beab8b0 b8c55190218ca4f4786bf045ac7d5436b8b46e3dfbef65724514680a62fa5360\
-9208b7e40881513561af077453a4abe63475989f6504946acf7b2d0f7a04f591 e4c0509dbef3644eb2f3ef653ae26e108ae8a65a1a8d614d5eb121e5fce64070\
-2ec1a6e71263f3a5ae71d3334c7b1489de0b64d48c50a8a93826caf6b7b7a8c3 f53fbf29bce6d1cb8d56673cf8ca8828bc61836a370c8bd093e65603b3a2a2ba\
-aeca3732e8e6f58a3543604955774a51e186b86396557532599dac794478cef6 0190a242fd6047990bab5ad55aefff4c14c8809e3f2cddbf8a27d792cd653ec7\
-c05454507341ec85fb17d1de364c3a7ccf119e0244f35c57d2461c5bad949fa0 6bb927b54a523ec8847f504fbeac3b2772890acf40e3793a29bfcaa67e60b3d2\
-e72ed4fdae3f0aed4f11db16a903f53282aa5b4c1f5bd1836db2488243b1417f 3c854287fac5a8a41ee08338be87165d6e6c6946dcd8985e695a5d7afc420e0f\
-3e8f2cd8281e59445a0dd59bd4ff1da6aef04558ddbddc722e739ab2cc90d8a0 8033bc830f172b3475b1f3c065c58ecff068573423346373cb6d4f9f0b0f07bb\
-ce7caa1c151af3305f43ef58c7decaf93193cb39c926006c9a2d4cb72cc987e2 ef0573a11e78732194d9497d3c5cd7eb05abe15c6f396f4d7ea4cfebefcf5ccf\
-d80e30a440d94c197f54e2125300f6794ffe1cfc050da9cd9419fcaa43657548 d3377e1b9e64695d32a25e9298bb145a12d119b602015d193e342ae528695361\
-fb499fecb6044c41d9c7b818b6f2067e99e83ae3d2154b8d0b5b9a049b920dd2 6e065d0ca158646a2b7d29a5f2cb36bd0e053281181d2c91a640ed70f1a0a1f5\
-49db9f2347138bf90aaef7b7168faa667a3f705ce62fbdc5a65eaacf0ceba564 956ec5046922585ea703dd97cac9831ab5051a0a598bedbbd7f0d369f737106b\
-9fa815b839c9dc3a0ff68fe2e5cb7e1db4baabb8909f67671244c9b478fc0285 4d855c936303467da2c284ea1b9ce9b166ecc5316d475f677fed5bb7e679f86a\
-4e19b50df9ada1ae28563e71a8c7006b385beb74fef2362de0d94b71062c743d 52f13a0b4f9a41a661e9a9afdc10a7fb3e0a893d83911d2196741c2b2b29f31d\
-559b3e0700d1e1e3c1a1989b6ee419f20d764dd497b3ae51b7203a775875c74d 070d8620bdf6b2a19abd0ff1787e6d25df63f46c2ca04fa8517e6d915a82ff4e\
-d4e029e043ed4697fa90d0a9fe4f916c5c677e164d27b4e53985c52b8c6c6998 e1b7fc4d1b9398dc8d60a90fe8460ac708d67b7a509e13af96d050e4230043da\
-6033696999be9b4eed8c5c6a632c3d4fcf2c9fa3e21e23dcd03823a797e043fc 66e1820357d053e2ae7e8f7e223b6086211e6a19c77b9aea38e9a7f880c17399\
-c837f6017350be0d2ebe3fcfad1a183d80439a01046ae66e577f5b648c5e5891 0d9053269b1a01911386ef74536dcadbad8275b657ce54e1f4d3ccb0563af41a\
-7f16d6b568ff2ba4a1565688d574b87673d9c72e3c2acec17d55ee2e657f65e6 b7cdb1bb66952cd9876b9747455f208c4a14e7905de0ea30a4515abe90c80a81\
-a9ad34c222c9ee5f7851a9f64fc0cd99d22d0b5e75c3c03b280ec5a789674cc8 93d6ff8c13d2dffc617df2d65cd8a8dda9e6155a397ec1a19ab2a586eb029efa\
-fd2364ba762efc863fddaf2453c1a27c3ac23824638e858ba63a7329407d1466 1a21037fd828ba41731cb2cba40a6c4755481b9fd3ae3a7740e39a128b04fee5\
-c911eebe8a6bc7289a524b16ae2f7829b5f938553748fe8149358ef4fdca10b2 525b4c58e5df14b98afba883ae3de0be8c7973f55a33af53bb2d7df3d3e8a1b1\
-f5b0f96e0917d97b033bc8b943400675963f8d156a724a9f425ce351fc1536d1 a306973cb669658f7cba38ad728b1b03de83315cf9ffc184d8aba3a150d42d66\
-16e6a6deb490f61735844882f3ad0540583da97b836bec8052b60794b9543b02 8472a5da4af265d3e1c0108af65fe7f0258e8ac12d63ddb42b973aeea3533d9f\
-4934f935669a4ab2b2ae634399e275b433fbcd257b3f5d881758fd4ed044af86 99d55402d11dcbe5a5de0be9527138cd0b506cc55266e5a545aa90a0bece8cd1\
-1e7ecdc1e4e7019b820e793038627a2a079097367e5a6714cf3bd6d13f8aaf42 073f1aa9e3c4032b03df006b0d7f90fa0d7d15f9ba1d8f8572c0065dafb3768f\
-d9d6694d478d33a5c466e625241545d66bfe790fe52b66d92c8f398939423b52 2a9a3b0ff5873569708d1652a27890fd3ece2ea19eebb7947be63c6c5342ed46\
-040545cf437318676dfb54b8e73d82ce3894c139916112938a2c5822161f97fa 1e006da91c85f35a99837f96fbf45d13950ceecdd522ca845cf01ae45562d52e\
-4bd703b20c66e0b6f8ec5c82358cb92e7e47e55532a355e6c49d4a15c3061d88 62381e55d56502009b258a9524a9922c96aec83f7add16e66d38fce60e336956\
-7c2bdbeba8f601db507dcb28377ce527657ce7f76d10bdb75de572b24f410436 cbee93a52438ceae2609b2ea98045371cb50800995d80bc09f72fd6f5d1fdd15\
-7f3cba22037bab47b43e2dc1f68f038f03454bf9a247978e6427a5fa21cfb830 8f09971d4575713924ea471f1e32bbf0fb0adccfcfc5d86f2e587c47caba44d0\
-4fab52ad1d1b1a0bbcaed61c91d24e73e89132a50873b00d8c9f10d2c307e3b2 846c6437be78e64b977b52192bbc191940c40096dcdd4646f5a5f93d769ae823\
-969d6aa140405f4adfde805a463e8b73870d23a0e949a0bf0cf6270d13f96aa5 2c03ac6b9c94716e2caafea70737dd0ae8821bff5b8d12e4888eea5d372a4d7a\
-337fe60af30fdbccac372353fceea5a4d8824618e79914d2147fd3bae8fc119b e8b7395c9dbe848c807ac77cebd7e9bd0589122aeacf51fb49600715b1092970\
-9f16a032a7e8fb5e8047050d2f08eacd8943af8ed1255f91a1236142468c8bbe 0186e5d7ef4c860adf27383e3b52c3a23aa73d19bced51b7a3082cfba79e4373\
-c918e40b370aed6d9d0d83b445e46262b3deb93d3be1caa15dce39261f5a8971 a4202ceb8e353bef47de36634e55869eece975dd7846dd9344860b2fbddc28cb\
-b54224704e00d363e6ab34b03e8dc4f3c1c2908f9348b2ff87b305e3f9e566fc f9702e6ab0f7aef9a0b5e16f2908886023f6d64153ac1177fa0ab7785120d46d\
-186336fc90be1e839cb25a383238f8ba451f87914194a94fe5a85011d4e80b4b 869c9653eb5e38e90f8dd63e182361081d877f64d8c09e919ccb8397d5f9f2f3\
-6defffd78282078ecef102afe7417906591f7b6f3ce258fc9aebd32aae3a589c 816acbeabe9e0a5cf6b32a1d1c1353253ba85a29f97594f29c19f0582330a006\
-b12b46a88b17d66ec813e5e69e7ac1144f6c746375275ffd495a4a69f79e10f7 e55d0a907b87e56f10e71b0a2ba586d50e0d0504f4757c4a687422a2f60142d4\
-0953457a3d0d5b5fdc4dbc5740cb7b08802d7e15c610d9f6c054d34774525b41 afa95d8652c12d86ef3ce7342affccd57c47752b574b05e009facf0eb8e10b06\
-1802cf185e954e1a948c416a4ef6f422cd30d930df8bbee9fcbddaded0d02ae0 77800aa18a3f10d76bc169c9eadd60bf380445819edee87a75ba4806471e33dd\
-759ba944ae60ba8323b8af59cb6a813f318e029138f83c5af312d5954fc6bfc6 1d6abcdb21dfdf48383f4c967808cfe32568b1b11276a204d9b09b0d74567901\
-89223b70cc8841b2dd3774eaf45f0ad338fc3ef0be0a16a0e8768d2f88ca7b7d fb53bc7e61308ff6dbb1906540e63257a2c8ba007524206f8f8ceb92ec25c019\
-c0fb2b0c1d39028285f6a90b11be11209018f6b0745f0abb5785e7ada7dab692 89dee917e5315fe5b09fcb71d4ca1a6993a8ce80c3be486977861521b9d65786\
-f92ac6e2434e0cb8fb74aa56943647b405a1baa429c951c5c52febb670e0ebd6 bea08cb37417c113257261782446d408ec806e7e32b87d53551e661d9be23c10\
-5e2f1ece2042ae7e1a460082d11b8459806a8ae2ee77234b8691ba84fe2cd8bf fcb5577ea557deb7bcd87bc744f12188276d0e0cc48118a8fc2cb0076db34c9c\
-aef38ecd3b7205e4f7fe8fdda3e025bb0b068534798ff654bfe8058e89a5dd98 aa01c2d4d0b482d85b176c6b25f7ade09cf188408705a075968e6be990080f10\
-e3d2240a07ad312b38e2d1f1f465f2bf075dc40a4b47a945b0f7607242e32bdc 931dde76dc4e0363ecdaaa850212dada4c42dfccc11d46af7efcdca4d65106ea\
-4019eaaa2167557c320004cae847fc6661fea29622122eb715b46a1a77d2f911 e70e1a1b763dd7c56bd083ccb72a081fa76bdecd662af46d100f90769279a1b5\
-c5e61bf48bff9c70149d33920103ebc5cccaaa8e2a9ae27d69aa3144f0514d08 899a44d8d654a171abf734d6ef9d62654c9428a0ba91ed8191b5ab66d7b18e8f\
-1b641ef6590f9ca936db50a024d0f9df0806c87bd1261cc369357a30fda7529e 5f596ef6d9851fb75bc54fbb060d5c847c7a1b9a4e01b6f2aff8c8165066e33c\
-f2348e4732e0d67cdd7206978a7f79f5e2d321b4bda504d7abb1cfe66b8e7efd 750a2162676933bafb11b3320b2ebf31ab5a98651fed7f84fa9b9c229ef2fbe7\
-8de127bf09691cac9a1bd42d07b2abe98499379afe4abc97f450896700a9c996 5572266eb4643b341aed834950f644102608581044809848bd700d528dd8f406\
-5c2b9643c337da45b127471974da289642a704ddb667a319645d6834252cc655 7dc4f2fef36f97bb1b92229cf494a7481c2cee2ea3baac201ef62d5346a2ef3a\
-330969bfd38dafdc3eed67a2b261b5942ab93f0f6f8bb6f3f67b580e34651aed a1dc9757e4b643e2ba122831093b7665d7e6bd601afc1eb7c4b1a8b2f3b9694a\
-4234df61e7dac44b9cb99b2c3b1d0b9bb9a12e55ad19e1aded5e388c55f155ae 47e0b6b137fa5da97fc840e039c1de974a331001f237616cf541cb54df9ec4e6\
-64956e7d851a27f8e4df13f51d17b88f1a07902879de46328270ebaa106b0281 4021fd408c9f0a1042820eb393ede0fa1438caac292695fccc6a15f96e74b7f6\
-f31044df4bd91e177896845a1d8d48adb53f13e3f2419aae05851ad26fc59fc1 025b3a472fc45a07c75e018101d8fcdc490feb3ef4268f6c3ee800c9dcf97413\
-5f034cae7af180649dee6f82847f07aa9bb0342dd85403a7c47e5b3a513c696f 3b29db7d47777477fa208edbb57beeb9b75d62d4b4b52deab52dcb47fed88c1d\
-8492fbee4a3ed25de17d7f83287fa9a092fe47fc9039d8f9dadbc207763150ee 2269ef35a0208e35671d75d6abba967e482b1d56452f718b60fa6968663f64c6\
-6da18627b4771dd5350e1f4f30b2a18a6af331d64d04bb1232565f81909cc9c6 2192abab0d39df133e038c8b342af046845a8dc9026a87af1b49f28eadb0f65e\
-ba78592303cc26f08cc40e31f949e5f1e864835585012811dc349c372d36f309 e04ea8b52ed9416823f419a87680fd96a3f8a6ad30c17ebbd54e8865716fd93b\
-0ab45bdae93767d27f4faf7c0650e28c3861855ed131f8bfbe137bd14b94acd1 00774f49dddd4c3ae1a47106567ee351a3bafc3d5e5e4fd436f28243b1343d36\
-7afa702da9a715b655c90d98ff19b0b87536711bc545db6ab771891464eba77b 029d339e7a06a5dfdf8343526271dc7d106014b1e736582ef5e3210da4a21a48\
-0d0e21153307c8062f1825af0dd621d60518e4eb33a9d4afe75b4dca82f2d5c1 f8a5409194c342faa10d447f7f73744870ca10364486a89dbc34c43612ff92a6\
-895681fdfecdfcf01a242728cb9bce0408dea8f3394521360785f6866d7afa96 e6ca14698cb58e130f86bba4771277fa27f6a84ad6d1f9a7ee227be574408b2d\
-dc32ca28f9dda74d95c89327b6f40f4409d84ab2afde143fbb2c9f2d127ea202 aff01e8dea6ff7c7d4e724955dfb2d78c3f65d9cabd32dc3fb0336a24090e0e0\
-bb1b2c6620d40c19575f37dd3f2f2e7e2fdd8f9b30f70de0f354f363bbb10d05 af8c09a992c548dfef75597bd531fae3442c5ff4354d068436d8a759789ec01f\
-179fbf7dc79595ce422d06d9ee783e676d55b1a9e64032c4ed34d3a81ec860d6 b6bceca602e54b132edde293c0b698e2ef680ea650f3dfe9b09030da4d214771\
-2ddc2c33ee05796f5e462e1f4b0490d25b28a3e9a38fc6e9947b91193c46192e a9eeb57445e3d69fd400a0e3e4e517fd4a70f276076cbe1a571fb55c9266f86a\
-322dabe712ad81a6c5ae51b2a46967ded48c4feda68ff22d07ebd1ea1b0ce02b e21f493e3bbba0753bf5e3088b4b02c7629ee31d02e1a838775aa59d2f533665\
-96b0d0948e8d68e0c865a9338a54c2a6c8f752c37a7e2c4b94c2b69a9b2d3719 bab92ef402807d83aa7a89ba7c638690914718b0d9a981e725aca3806d5f0312\
-4ef219b20f8202426ef8688673702cef3557c344cc8d688190267293b7f2b9e6 b5ba4952c8356f2eea2769b416a37451d80436c7190f567b411e9bd1395a8e72\
-e59433fbc6db9f2896612e5f101c3d060796f09c25152787079a774173cb6af7 7c8cb80a4e5d26969877d2f831e68200abfc3fe85ee68b0cb1a6e1537d2741e2\
-65b27d43b350b611073e42c4cd992a03f1246187caac69bf67dc4772b96caee7 6342d2272430589684858d33bd1225dc4a72aa016c598e8c0951fa47ad90ccae\
-6c435564d74d968d3149ab3ba7e99c32694a137318c10aa01ae89e9a413646e8 51576f66bed49b6125b13930fec299012bb67db38e8771d397fd95a86b3c5943\
-0c975f8165ed003228c4534d7f4c3bf5b95670f6945029ec4862b81800f0542e 1336a278abba7984523aa4daf2f77e38d154584c3ba0025c3891d1c27354b309\
-22bea06030d2e3fb68cb5e6303f8a045fae54fdca4dbbe575418ac3cb17291d1 70a06c11986cd368fc7fb96f78624d0b89d60cc9dce11396b68c9a78d5ebbadb\
-9a7bd29bf8fe49bdf2003ea81ce7bcdfac839a13619925a4cf2461e512477542 864e11da746344912920fedcb322e56f666f4773fcf9bf3ea24f232330e57f76\
-19688f065e1824542953dcef783793bdf6f7375c6429b21a2410864aa9c10170 de3301eba8abd8e2efc3aca1f74d7b65fff6fe7fb675e895998b1c5327cb5ebd\
-ef2f228601e6d55c3f25eb57deebf166b01b0bbfeb1e078afbdce0447b0811ee a50f64b2c0a0182318d92e941a90791b93ca905fb9c83613db38982959e53897\
-1ce3e09102a251e3a5914723c2cfa22aebdbf1d030ae2dad40ee5d4cae68c86e a616d9defb8550b063b06e9ad3d50604580aa013779c7f369f85b49a920da158\
-1a8d338433b26b5d705db80f43f265bb1026cdd35d0041c4d7cd6eb7a59ccf96 1c4e271f825c805c84d72bd572daf147b5f8f9ebd4701d24d208d01b3f6cbb9d\
-6b85211ac2aa104fe60fd95b9859df1434fbfb38aeab3a26b787dc6a9b293b5a 78ec387b8a046384030a16c4c5640b186714e3baebdb8d7f95b60e44782281e3\
-c5c9d4ae9c8e75b096d30281f103e61609832398efd40e6fa243263531a3bcb8 62845238af04430d5ebc9dce46a753e9cea17ab018acab6578a6ce75c1b0bdec\
-8da1d7a52f0e67bfd39c8f677c3d6fe07610e370dad23e250b8dd6fb39c3e2d1 9205a418e1cefccb9bb568e64388ec43b955e7021505c77522fae6c817cc6c0c\
-3049bf26ebdef9caa9b4eab5f549261805b23b7ca3348d65538d40f873cc0a10 5c8c169e96aad1929710ae29915d49a76968c459822a42d1e82ae0c32de49151\
-cfbff2225178371b8c11535d9e79df0ebb7867444e5f6046813fad613c28fe57 1c4060d6d86ea902aad6ae1a546c71b425ff7ba8a9aa39a11158cd2fcd5208a7\
-e709eef775d96d0c641ac5e07bc74b6abf8241cc7ca9b76f3837be86562a753f 8a0bdd0ff1132adfb2c1bfc5340aa0c90bb1be0f31c30fdd76e4d9dad1321974\
-65d4a76c92710a9a5fbf00e0bc4d7e50b0984b81238c93a82d6ac69e90d1f23d b129899530c5271f6b7a65331fc726aaeac164fe8afb66636aa4ea9730c1bfb2\
-46c3cd9f3699ca3bfab873714f424db8144d92719d0b7835ed940a832b14ea2a ecb36142c42a503752eaa65d5a97cb53d0399476929840ee2b162e38f544c5e2\
-38aae0ae16bc8b8b76287af427ad4f311262ce3c1924608a6a2efbbfb0be2795 bf8064d440f9191f6dced7311b72f3a896b049737bbb2343342686643b778de1\
-e4383187891f086d9d34a12c8da2eead1e3a64d08f870b0d48cba2cb951061ee e9f7ee1a9523abcd1e269561084b99b90e8e72583f2849b24b4a024deb2c30ac\
-dc041e319f43b3b42bd02c912df67babcda589b7388a1855b35dd1230cacf5cc 408d182b9c515532cf26610e637b9b1e458e0f025e4e5335bb9868bf01ce1e63\
-50e64697092f191d6f5036b3f99960bc589f2ffa58330107e223c80b0b452a37 2ef342d93a227f57af6c70ee24b1ee9fccd0137dbbbae0372db66b5337099e9b\
-343f91178d272a5e926a0027e70ec0faf15073978a138141c2d583b64b4d48de d884dbf405634de36ee91f31ef7d78d4c8dd1f7768a9aac3e2909964a38eedbb\
-5b22c74863b2ffacf4c8995d87f4c7ce8f37a88997053c57073914792803e5d7 a7351243de2ef798da2200e16dfb769505131e36d9c38035fe8acda3a8c77c3e\
-7224098e8de49a34e5ca8ffcd2b6bb491e221b3cead0cc27ebecf2a700ac003f 504afc80628592270e52ffab53a2665c8c87fc840586d0dead35adbbb076dd07\
-9c46ba735a3ee360a23ff6194691bb8d9b5e48beca3f2f365e0d89c9a4679495 02d4476c6864bae8fba80eb004e80f0cbcd57b97a3a75cb15ca532b719554cba\
-ff45464fea8af203b3d6107d23bbb5272da6558419935eefb24bdc96342a8d92 3b9d19e345fe919d9ef179e27eecd138f17f178bb3a336c60e7426952e47fb02\
-b9b528a70e951ac4c9b8509740f233800cc763d5ebba72a0b794f37f5f77ef1e 44e38cbdb11d597b1e0c41da5f6e946a52aa708674149b6d104e7d4fbafe68fe\
-01b80c180efa1dbfd40901b8a226f3288bcff04be855cd63e28e9affdd91a3d5 813680ef292e4d9531c08db3eae80cbe9fa91eba35a90102841de8f5a8367a04\
-b9c847343ae9fc2cc9645b12ba520a10e4f54b13927b49ca629cfca7a7c1a336 ac263ab9f9e6f20ffe9501e0a30144aa258dc1a4bbc57d97ad0680716c8e9140\
-a147c55937be42f8d207fcdc51725ba5a9967d71746bb633df6e9ba2445ba100 4a4503b16a363e37aad794a839cf136853fb648327d90fe5be7c6778bbe421d1\
-a2910638c3fe4bb480bd404d79106446b221daf5aae3c2a0788bcfb77464bbd1 efcae96d4c1667e4c9a50fe2dd9f328a3a89f7771fc2d04c1e31867a90e7c925\
-c6e779747132b1fe89455a7ff7432d5a75202ee5e58a5d8721c5eda8ccf2d0f1 62327257be909914544ec2f75bc09c73f94afd0f36ef1d177596f7da080da124\
-12c20d04d5d85baed4ab19749ab4736ddda28df3dae1b2b83624cc0640caf81a 9a148a936737a2918b4233d9711afada13ead59667825c0f84c04d51594d7fc8\
-687533bbfdc8a4ea29b1b417daf4dd7b6b3dbc73fdff96d15fac38c637657766 77dad58e595bf961c55618124b4b85622902677665c47cbedb4cc038fea4ac38\
-918df80b0f676a795d7c1bdab3fad3ad3987fb54cb5c6557b5820fa805ee493b 80c4662b26021b19cc2b0b13d2eabd152f13c27d1006b86ce186fafd6c3e2f9c\
-76ec5291da56d248ac8fe1a041e158e904b1232f629fe4d8412d0ac545b25acc 35db1d470562e8d83e9f11b319329d2c3e2bbe69f733d80f0c1014c2e6d9c11e\
-0648c7efa005e0ed2b849be5341d32a02b66c8bec46949f0bfe91df2043f53c4 0622c0f6d74fbd2fe8b697e45fcae245a3e89565952476ccebe99016b7abe84b\
-f49ccd7852b12b47e05bfb98f50dda9581358831d922fd6cfae6675504373c8f abff488f160e93e116c9b7b0f9c7126f38b44b5d658261386186648f0c891764\
-cd1d7ba22a70010bde4654fa5c08b21935da4503991d64bfc5d72a42ef1bfbd3 8208ad87aaac7c3e3d254460a287143a79189f0e69271a3174e7e4e78e6f3bcd\
-4af9a3869c63522e7be467d26da68801c354ba6417c651f0704cfe5b38c85a57 a6c4a5732741011a58b06629a6c1c8602790375d1bd9a0e5bcae06118ded5fff\
-01a38f159bd9c2913d5d003d9ef085a458061bd91fd90ed48f181c3bbabb6a7e def50d30efafe45021323434ae97923c87279248adea6a20366b5c5adec8da8f\
-adcccb72f6c7b5426078b5e55e4f3041d4db9327aa51f1cae64a83de0bf24182 c40a8a6f804d6124e3e29418b3024b2cee5a8ea862f17bcfc88df3cc748e379b\
-a8a48e4c8c1769e8c5f770b4aaac06ec175a1e13dbd22688244bbb4fd92b7fef 85bc72f37e6568beb3d95c1facd7bae5aea05d7cd903cf8a34a576b9799a0e8d\
-4bf03365c4c099c2b2d949fc8308b6ce9c9a10c69a34f875c73fd9fef5fd03fd c1469a3e5cab0219b08f9da2bc855be1f35dc078b1cf57bf5648971e894ca9ae\
-bbf8792b4326502dc46e799320939fd3adb27cf62690ff9924602bc415bd5438 9204cb11c338a651bcef9d325190ce17fc2e0fa893f442a239e1025ff9d4b30d\
-ebb8dce00910917c9d085260ac1ec61895c87eccfbea79f82220ba5b59468f62 3a3ec534931a4e347acb3c36a6076ae03a64c8b5ad4a7dcb7bbc11ea724cbdfc\
-d6fc5ecea6929501ec5589e347b9ec17d804550dbc84af43fad1cab7299150dc\
-33b5c602e89e69b10180b320a7cd32ececa387c14e2353cce3e5dfe22c5f89ff\
-",
-["pogos/update.key"] = "8a5feaa17fd1d5f7c217a26fda644f017b45cd70b685e3bf841c462de8bd8b27 2\
 ",
 }
 -- PogOS Setup. The build script (tools/build.lua) puts `local FILES = { [path] = content }` above
