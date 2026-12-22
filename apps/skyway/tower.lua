@@ -150,10 +150,25 @@ local function comms()
   end
 end
 
+local opened = {} -- wireless modems we opened the GPS channel on, closed again on exit
 local function gpsLoop()
   -- A tower never moves: `set skyway.pos "x y z"` stands in for GPS out of range of any GPS hosts.
   local fx, fy, fz = tostring(settings.get("skyway.pos", "")):match("^%s*(%-?[%d.]+)[%s,]+(%-?[%d.]+)[%s,]+(%-?[%d.]+)%s*$")
-  if fx then tpos = { x = math.floor(L.num(fx) or 0), y = math.floor(L.num(fy) or 0), z = math.floor(L.num(fz) or 0) } end
+  if fx then
+    tpos = { x = math.floor(L.num(fx) or 0), y = math.floor(L.num(fy) or 0), z = math.floor(L.num(fz) or 0) }
+    -- ...and with it the tower is a GPS host too, like `gps host x y z`, while this app runs.
+    for _, m in ipairs({ peripheral.find("modem", function(_, m) return m.isWireless() end) }) do
+      local side = peripheral.getName(m)
+      if not m.isOpen(gps.CHANNEL_GPS) then m.open(gps.CHANNEL_GPS) opened[side] = true end
+    end
+    if next(opened) then flash = { ("GPS host at %d %d %d"):format(tpos.x, tpos.y, tpos.z), os.clock() + 4, colors.green } end
+    while true do
+      local _, side, ch, replyCh, msg, dist = os.pullEvent("modem_message")
+      if ch == gps.CHANNEL_GPS and msg == "PING" and dist then -- no dist: another dimension, can't help
+        pcall(peripheral.call, side, "transmit", replyCh, gps.CHANNEL_GPS, { tonumber(fx), tonumber(fy), tonumber(fz) })
+      end
+    end
+  end
   while true do -- returning would end the app (waitForAny)
     local x, y, z
     if not fx then x, y, z = gps.locate(2) end
@@ -279,7 +294,7 @@ local function draw()
     B[id] = ui.button(root, bx, h, label, fg or colors.black, bg or colors.white)
     bx = bx + #label + 3
   end
-  if flash and os.clock() < flash[2] then ui.text(root, 1, h, ui.trunc(flash[1], w), colors.red, colors.lightGray) return end
+  if flash and os.clock() < flash[2] then ui.text(root, 1, h, ui.trunc(flash[1], w), flash[3] or colors.red, colors.lightGray) return end
   if ctl then
     local k = ctl.on
     local t = ("%s%s%s%s  R/F burner %d  Space stop  F6 release"):format(k.fwd and "W" or "-", k.left and "A" or "-", k.back and "S" or "-", k.right and "D" or "-", ctl.thr)
@@ -490,4 +505,5 @@ end
 local nxt
 parallel.waitForAny(function() nxt = ui_loop() end, comms, gpsLoop)
 if ctl then pogos.net.send(ctl.addr, { sky = "ctl", off = true }) end
+for side in pairs(opened) do pcall(peripheral.call, side, "close", gps.CHANNEL_GPS) end
 return nxt
