@@ -1,4 +1,4 @@
-commit 4440b02ad42670626ba8570230799bd9f986712e
+commit d27246ea1145cdcb705b54de40c43f83689c8b3b
 100644 blob 8b137891791fe96927ad78e64b0aad7bded08bdc	apps/pogtanks/a
 100644 blob e6bd1ce0e18018e464734893dffef26d7b9424f4	apps/pogtanks/gfx.lua
 100644 blob 2ef3ad06774f12cf6799b5554b3be2b51c456a6a	apps/pogtanks/icon.txt
@@ -10,4 +10,4 @@ commit 4440b02ad42670626ba8570230799bd9f986712e
 100644 blob e18ad68a8f7bfb77711afe0a0b0975764291794b	apps/skyway/name.txt
 100644 blob ee966d5a6a62396dff0b2c7008f01779f35869aa	apps/skyway/pilot.lua
 100644 blob 850418c2376464dde7b2cce6402764c61f8d1779	apps/skyway/skyway.lua
-100644 blob 2b4da038e7bd0aebbe907dd9017b97f8b768b213	apps/skyway/tower.lua
+100644 blob 54f1b2c058f8d82cbd5a1ae1abf96f2588229788	apps/skyway/tower.lua
