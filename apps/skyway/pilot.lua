@@ -12,6 +12,8 @@ local CH = {
   { id = "burner", name = "Burner" }, { id = "fwd", name = "Fwd", key = "W" }, { id = "back", name = "Back", key = "S" },
   { id = "left", name = "Left", key = "A" }, { id = "right", name = "Right", key = "D" },
 }
+-- Twin mode: one clutch per propeller. W runs both; A stops the left one (yaw left), D the right one.
+local TWIN = { CH[1], { id = "propl", name = "L prop" }, { id = "propr", name = "R prop" } }
 local SIDES = { "top", "bottom", "left", "right", "front", "back" }
 local KEYMAP = { [keys.w] = "fwd", [keys.s] = "back", [keys.a] = "left", [keys.d] = "right" }
 local OPP = { fwd = "back", back = "fwd", left = "right", right = "left" }
@@ -19,10 +21,10 @@ local RANGES = { 32, 64, 128, 256, 512, 1024, 2048 }
 -- shortcut: untuned altitude-hold gains (throttle/s per metre off target, per m/s of climb); retune if it bobs.
 local KI, KD = 0.08, 1.5
 
-local function defaults()
-  local out, used = {}, {}
-  local want = { burner = "top", fwd = "bottom", back = "back", left = "left", right = "right" }
-  for _, c in ipairs(CH) do
+local function defaults(list, out)
+  local used = {}
+  local want = { burner = "top", fwd = "bottom", back = "back", left = "left", right = "right", propl = "left", propr = "right" }
+  for _, c in ipairs(list) do
     local s = want[c.id]
     if peripheral.isPresent(s) or used[s] then
       s = ""
@@ -35,8 +37,10 @@ end
 
 local cfg = {
   call = settings.get("skyway.call"), atc = settings.get("skyway.atc", "atc.dc.pognet"),
-  out = settings.get("skyway.out") or defaults(), inv = settings.get("skyway.inv", {}),
+  out = settings.get("skyway.out") or defaults(TWIN, defaults(CH, {})), inv = settings.get("skyway.inv", {}),
+  twin = settings.get("skyway.twin", false),
 }
+local function outs() return cfg.twin and TWIN or CH end
 local firstRun = cfg.call == nil
 cfg.call = cfg.call or (os.getComputerLabel() or "SKY" .. os.getComputerID()):upper():gsub("[^%w]", ""):sub(1, 8)
 
@@ -68,10 +72,16 @@ local function drive(target, v)
   local name, side = target:match("^(.+):(%a+)$")
   if name then pcall(peripheral.call, name, "setAnalogOutput", side, v) else pcall(redstone.setAnalogOutput, target, v) end
 end
+local function want(id)
+  local on = S.on
+  if id == "propl" then return (on.fwd or on.right) and not on.left end
+  if id == "propr" then return (on.fwd or on.left) and not on.right end
+  return on[id]
+end
 local function apply()
   local free = not locked(status())
-  for _, c in ipairs(CH) do
-    local v = c.key and (free and S.on[c.id] and 15 or 0) or math.floor(S.thr + 0.5)
+  for _, c in ipairs(outs()) do
+    local v = c.id ~= "burner" and (free and want(c.id) and 15 or 0) or math.floor(S.thr + 0.5)
     if cfg.inv[c.id] then v = 15 - v end
     local tg = cfg.out[c.id] or ""
     if last[c.id] ~= tg .. "=" .. v then last[c.id] = tg .. "=" .. v drive(tg, v) end
@@ -318,17 +328,20 @@ local function setup()
     b.call = ui.button(root, 12, 2, cfg.call, colors.black, colors.white)
     ui.text(root, 2, 3, "ATC", colors.gray, colors.black)
     b.atc = ui.button(root, 12, 3, ui.trunc(cfg.atc ~= "" and cfg.atc or "(none)", w - 14), colors.black, colors.white)
-    ui.text(root, 2, 4, ui.trunc("Outputs (click: next, right-click: back)", w - 2), colors.lightGray, colors.black)
-    for i, c in ipairs(CH) do
+    
+    b.mode = ui.button(root, 12, 4, cfg.twin and "Twin props" or "4 clutches", colors.black, colors.white)
+    ui.text(root, 2, 4, "Steering", colors.gray, colors.black)
+    for i, c in ipairs(outs()) do
       local y = 4 + i
       if y > h - 2 then break end
       b["n" .. i] = ui.button(root, 1, y, ui.trunc(c.name .. (c.key and " " .. c.key or ""), 9), colors.white, colors.black)
       local tg = cfg.out[c.id] or ""
       local note = tg ~= "" and not tg:find(":") and peripheral.isPresent(tg) and " (" .. peripheral.getType(tg) .. ")" or ""
       b["t" .. i] = ui.button(root, 12, y, ui.trunc((tg == "" and "off" or tg) .. note, w - 20), note ~= "" and colors.red or colors.black, colors.lightGray)
-      if c.key then b["i" .. i] = ui.button(root, w - 5, y, "INV", cfg.inv[c.id] and colors.black or colors.lightGray, cfg.inv[c.id] and colors.yellow or colors.gray) end
+      if c.id ~= "burner" then b["i" .. i] = ui.button(root, w - 5, y, "INV", cfg.inv[c.id] and colors.black or colors.lightGray, cfg.inv[c.id] and colors.yellow or colors.gray) end
     end
     if h >= 13 then
+      ui.text(root, 2, 10, ui.trunc(cfg.twin and "W: both props. A/D: stop one to turn." or "Click an output: next, right-click: back.", w - 2), colors.gray, colors.black)
       ui.text(root, 2, 11, ui.trunc("Click a name to pulse it for 1 s.", w - 2), colors.gray, colors.black)
       ui.text(root, 2, 12, ui.trunc("INV: Create clutches stop when powered.", w - 2), colors.gray, colors.black)
     end
@@ -340,7 +353,7 @@ local function setup()
       for k, v in pairs(old) do if v ~= cfg.out[k] then drive(v, 0) end end
       last = {}
       settings.set("skyway.call", cfg.call) settings.set("skyway.atc", cfg.atc)
-      settings.set("skyway.out", cfg.out) settings.set("skyway.inv", cfg.inv)
+      settings.set("skyway.out", cfg.out) settings.set("skyway.inv", cfg.inv) settings.set("skyway.twin", cfg.twin)
       settings.save()
       if ui.hit(b.tower, cx, cy) then return "tower" end
       apply()
@@ -348,12 +361,16 @@ local function setup()
     elseif ui.hit(b.call, cx, cy) then
       local s = L.prompt(root, "Callsign: ", cfg.call)
       if s then cfg.call = s:upper():gsub("[^%w%-]", ""):sub(1, 8) end
+    elseif ui.hit(b.mode, cx, cy) then
+      for _, c in ipairs(outs()) do if c.id ~= "burner" then drive(cfg.out[c.id] or "", cfg.inv[c.id] and 15 or 0) end end
+      cfg.twin = not cfg.twin
+      last = {}
     elseif ui.hit(b.atc, cx, cy) then
       local s = L.prompt(root, "Tower address (blank = none): ", cfg.atc)
       cfg.atc = s and s:gsub("%s", "") or ""
       S.heard, S.atc, S.started = nil, nil, os.clock()
     else
-      for i, c in ipairs(CH) do
+      for i, c in ipairs(outs()) do
         if ui.hit(b["t" .. i], cx, cy) then
           local list, cur = targets(), 1
           for j, v in ipairs(list) do if v == (cfg.out[c.id] or "") then cur = j end end
