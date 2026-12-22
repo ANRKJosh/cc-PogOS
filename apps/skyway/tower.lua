@@ -103,8 +103,12 @@ local function comms()
 end
 
 local function gpsLoop()
-  while true do
-    local x, y, z = gps.locate(2)
+  -- A tower never moves: `set skyway.pos "x y z"` stands in for GPS out of range of any GPS hosts.
+  local fx, fy, fz = tostring(settings.get("skyway.pos", "")):match("^%s*(%-?[%d.]+)[%s,]+(%-?[%d.]+)[%s,]+(%-?[%d.]+)%s*$")
+  if fx then tpos = { x = math.floor(L.num(fx) or 0), y = math.floor(L.num(fy) or 0), z = math.floor(L.num(fz) or 0) } end
+  while true do -- returning would end the app (waitForAny)
+    local x, y, z
+    if not fx then x, y, z = gps.locate(2) end
     if x then tpos = { x = math.floor(x), y = math.floor(y), z = math.floor(z) } end
     sleep(tpos and 60 or 15)
   end
@@ -211,6 +215,7 @@ local function draw()
     btn("msg", "Radio")
   end
   btn("all", "Radio all")
+  btn("pilot", "Pilot mode")
 end
 
 -------------------------------------------------------------------------------- actions
@@ -267,6 +272,7 @@ local function ui_loop()
     elseif ev == "key" and (a == keys.equals or a == keys.pageUp) then range = math.max(1, range - 1) draw()
     elseif ev == "key" and (a == keys.minus or a == keys.pageDown) then range = math.min(#RANGES, range + 1) draw()
     elseif ev == "mouse_click" then
+      if ui.hit(B.pilot, b, c) then return "pilot" end
       local done
       for _, id in ipairs({ "air", "mode", "clear", "ground", "msg", "all" }) do
         if not done and ui.hit(B[id], b, c) then act(id) done = true end
@@ -282,4 +288,6 @@ local function ui_loop()
   end
 end
 
-parallel.waitForAny(ui_loop, comms, gpsLoop)
+local nxt
+parallel.waitForAny(function() nxt = ui_loop() end, comms, gpsLoop)
+return nxt
