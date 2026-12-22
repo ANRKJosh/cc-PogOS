@@ -1718,6 +1718,8 @@ end\
 --   media.lua [drive side | file path]\
 -- YouTube audio comes from terreng's ipod backend (third party; the same one Minux's musicstream uses).\
 -- Songs are kept whole in memory, so pause, seek and resync restart the speakers mid-song.\
+-- Another app can duck the music for an alert: os.queueEvent(\"pogos_duck\", seconds) plays it at a quarter volume\
+-- for that long (restarting at the same spot, as a speaker can't change the volume of audio it has queued).\
 local dfpwm = require(\"cc.audio.dfpwm\")\
 local ui = pogos.ui\
 local root = term.current()\
@@ -1730,6 +1732,7 @@ local arg = ...\
 local views = { { items = {} } } -- library, then search results / an opened playlist on top\
 local sel, top, msg, query = nil, 0, nil, nil\
 local vol, loop = settings.get(\"pogos.mediaVolume\", 4), \"off\" -- vol in quarters: 4 = speaker volume 1.0\
+local duck, duckTimer -- os.clock() the duck ends; its timer\
 local np -- now playing: { q, i, it } + side (disc) or data, at, t0, held (paused at), wait (timer), sent, dec, dbuf\
 local spk, reqs, songs, b = {}, {}, {}, {}\
 \
@@ -1843,7 +1846,7 @@ local function pump()\
     while o <= #data do\
       local buf = np.dbuf[o]\
       if not buf then buf = np.dec(data:sub(o, o + CHUNK - 1)) np.dbuf[o] = buf end -- always the next chunk in order\
-      if not s.playAudio(buf, vol / 4) then break end\
+      if not s.playAudio(buf, duck and vol / 16 or vol / 4) then break end\
       o = o + CHUNK\
     end\
     np.sent[n] = o\
@@ -1928,6 +1931,15 @@ local function handle(ev, a, c, d)\
   elseif ev == \"timer\" and np and a == np.wait then\
     np.wait = nil\
     pump()\
+  elseif ev == \"pogos_duck\" then\
+    local untilT = os.clock() + math.max(0.5, math.min(10, tonumber(a) or 1.5))\
+    local was = duck\
+    duck = math.max(duck or 0, untilT)\
+    duckTimer = os.startTimer(duck - os.clock())\
+    if not was and np and np.data and not np.held then begin(math.floor(pos())) end\
+  elseif ev == \"timer\" and a == duckTimer then\
+    duck, duckTimer = nil, nil\
+    if np and np.data and not np.held then begin(math.floor(pos())) end\
   elseif ev == \"timer\" and a == tick then\
     tick = os.startTimer(1)\
     if np and np.done and pos() >= #np.data then np, msg = nil, \"Finished\" end\
@@ -6846,7 +6858,7 @@ term.setBackgroundColour(colours.black)\
 term.clear()\
 term.setCursorPos(1, 1)\
 ",
-["pogos/files.txt"] = "build 2026-12-22 00:09\
+["pogos/files.txt"] = "build 2026-12-22 11:13\
 pog/box.lua f6b24f55cbd42722c34e41a6b0f20004d14b9efadca3589fed5a68e7a183b22a\
 pog/chacha20.lua a334b89415809e80d4bf56589c07dbb7804662516400a8f80c5b493d4a2e0ebd\
 pog/client.lua e94c416e98f82d3c2e65f79ab030bc106cd4f502593aa9a230c0910a8ecdf670\
@@ -6860,7 +6872,7 @@ pogos/apps/control.lua 2a327410a67606e3394a314ec76ed18fbbbe65cdf916a43028105424c
 pogos/apps/explorer.lua 396bdb94592b5842774c0ce7197f4bfc72cf777e078c140fcad017d896b3d1a3\
 pogos/apps/files.lua 0275364b520500d48ec5add7deea4716f570c9ba7f6be6fe7877360b38f7ff6e\
 pogos/apps/mail.lua 7c2c2cab3ec60dbeebcfa4a519e471acd271946520a82a248aa04e136607cb65\
-pogos/apps/media.lua 74c3757fba81bc51781d3818bfb511d87375981ab4b3fd7394b1a5ff1b3c380f\
+pogos/apps/media.lua d9092b16b69fe1790cb8fb3e7afad4895959693b2d9cda58b5ba5799976b532c\
 pogos/apps/messenger.lua 214828bdbfd76a1189630499438bed12f2317612c44d7dd3e71147173db63d20\
 pogos/apps/network.lua 69c8f417881eb9d73b8e51a21fc01e0c8c0fa9a1c9791fca6dc1231a8a4c2aa4\
 pogos/apps/notepad.lua 116b4eaf13ef3bd76743007e0d3e450f0b60500ca67b2912e18fb462074b82fc\
